@@ -261,3 +261,58 @@
 - 常時動く資源（NAT、ALB、VPC Lattice、プロビジョンド同時実行）を置かない。
 - 共有の secret をなくす（B5 の STS の JWT）。
 - 用が済んだリソースはすぐに消す。
+
+## 17. 区間②: エージェント → AWS MCP Server（実機、2026-11-29）
+
+### 構成
+- エージェント（`packages/agent`）が、B5 でユーザーのロールセッションを得る（`src/aws-session.ts`）。
+  - セッション名は Runtime のセッション ID にする。
+  - `SourceIdentity` には、交換後のトークンの claim から、STS がユーザーの `sub` を入れる。
+- Claude Code の MCP クライアントは SigV4 で署名できない。そこで、エージェントのプロセスの中に、127.0.0.1 で待ち受ける署名の中継を置いた（`src/mcp-proxy.ts`）。
+  - Claude Code には `type: http` の MCP サーバーとして渡す。
+  - AWS の認証情報は親のプロセスのメモリにだけあり、Claude Code の子プロセスには渡らない。
+- 転送先は、リクエストの `mcp` で切り替える。
+  - `direct`: AWS MCP Server を直接呼ぶ。
+  - `gateway-caller`: Gateway `gekko-mcp`（受け付けは `AWS_IAM`）→ パススルー（`CALLER_IAM_CREDENTIALS`）→ AWS MCP Server。
+  - `gateway-role`: 同じ Gateway → パススルー（`GATEWAY_IAM_ROLE`）→ AWS MCP Server。
+- `gekko-binding-b5` の権限:
+  - AWS 管理ポリシー `ViewOnlyAccess`（メタデータの読み取りだけ）を付けた。
+  - `aws:ViaAWSMCPService` が true でない呼び出しは、明示的に Deny する（`BoolIfExists`、`InvokeGateway` だけを除く）。
+- Agent SDK では、`tools: []`（組み込みツールなし）、`strictMcpConfig`、`allowedTools` で、AWS MCP の読み取り系のツールだけを使わせる。`get_presigned_url` は `disallowedTools` に入れた。
+
+### パススルーのターゲットの設定（CLI と CloudFormation で受け付けられた形）
+```json
+{"http":{"passthrough":{"endpoint":"https://aws-mcp.us-east-1.api.aws","protocolType":"MCP"}}}
+[{"credentialProviderType":"CALLER_IAM_CREDENTIALS","credentialProvider":{"iamCredentialProvider":{"service":"aws-mcp","region":"us-east-1"}}}]
+```
+- `CALLER_IAM_CREDENTIALS` でも `iamCredentialProvider`（`service`、`region`）を受け付けた（文書には例がない）。
+- 呼び出す URL は `https://{gatewayId}.gateway.bedrock-agentcore.{region}.amazonaws.com/{targetName}/mcp`。Gateway への署名は `service = bedrock-agentcore` で行う。
+
+### 結果
+
+| 経路 | `initialize`、`tools/list` | `tools/call`（AWS の API を呼ばないツール） | `tools/call`（`run_script` から AWS の API） | CloudTrail の身元 |
+|---|---|---|---|---|
+| `direct` | 成功 | 成功 | 成功 | `gekko-binding-b5/<セッション ID>`、`sourceIdentity` = ユーザーの `sub`、`invokedBy` = `aws-mcp.amazonaws.com` |
+| `gateway-caller` | 成功 | 成功（`list_regions`） | **401**（「Your AWS credentials are invalid or have expired」） | — |
+| `gateway-role` | 成功 | 成功 | 成功 | `McpGatewayRole/gateway-session-invocation`、`sourceIdentity` なし、`invokedBy` = `bedrock-agentcore.amazonaws.com` |
+
+- `gateway-caller` の 401 は、管理者の SSO のセッションでも、B5 のロールセッションでも同じだった。
+  - Gateway は FAS で呼び出し元の身元を AWS MCP Server に渡す。しかし、AWS MCP Server がその身元で下流の API を呼ぶ段階で失敗していると見られる。
+  - 401 を受けた Claude Code は、MCP の OAuth（動的クライアント登録）を試み、404 になった。
+- `direct` の書き込み（`CreateBucket`）は `AccessDenied` になった。CloudTrail にも、ユーザーの `sourceIdentity` 付きで拒否が残った。
+- ポリシーシミュレーターでの確認:
+  - 文脈キーがない呼び出し（AWS MCP Server を経由しない直接の呼び出し）では、`ListFunctions` も `CreateBucket` も `explicitDeny` になった。
+  - `aws:ViaAWSMCPService = true` を付けると、`ListFunctions` は許可され、`CreateBucket` は `implicitDeny` になった。
+- 速さ（`run_script` の1回）: 直接でも Gateway 経由（`gateway-role`）でも、9秒台だった。`initialize` と `tools/list` は、どちらも1秒前後だった。
+
+### 区間②の結論（段階1）
+- **ユーザーの身元を CloudTrail に残すには、AWS MCP Server を直接呼ぶしかない**（Gateway を通さない）。
+  - `CALLER_IAM_CREDENTIALS` は、AWS MCP Server が下流の API を呼ぶところで動かない。
+  - `GATEWAY_IAM_ROLE` では、下流の API を呼ぶ身元が Gateway の共有のロールになる。ユーザーごとに権限を絞れず、CloudTrail からユーザーをたどれない。
+- Gateway を通す場合、統制と可観測性で得られるもの（Gateway のログ、ポリシー、レート制限）と、失うもの（ユーザーごとの IAM の権限、CloudTrail の身元）の比較は、レポートで扱う。
+- 区間②の統制の代わり: ロールの権限（`ViewOnlyAccess` と、AWS MCP Server を経由しない呼び出しの Deny）、Agent SDK のツールの絞り込み、CloudTrail（`sourceIdentity` = `sub`、`invokedBy` = `aws-mcp.amazonaws.com`）で補う。
+
+### 片付け
+- 試験用の Gateway（`gekko-mcp-try`、CLI で作成）とそのターゲットは削除した。
+- プローブの Runtime（`gekko_probe`）、Gateway のターゲット `probe-runtime`、プローブの実行ロール、ロググループを削除した。中継が受け付ける呼び出し元は、エージェントのロールだけにした。
+- 残した Gateway `gekko-mcp` は、Gateway のあり・なしの比較（bench）に使う。使い終わったら削除する。

@@ -1,5 +1,5 @@
 // Gateway 経由（区間①）で、Agent SDK のエージェントを呼ぶ。
-//   node invoke-agent.mjs --prompt "こんにちは" [--user me] [--session <id>] [--via gateway|runtime]
+//   node invoke-agent.mjs --prompt "こんにちは" [--user me] [--session <id>] [--via gateway|runtime] [--mcp direct|gateway-caller|gateway-role|none]
 import crypto from 'node:crypto';
 import { outputs, readLocal, arg } from './lib.mjs';
 
@@ -21,7 +21,7 @@ const res = await fetch(url, {
     'Content-Type': 'application/json',
     'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': arg('session', `agent-${user}-${crypto.randomUUID()}`),
   },
-  body: JSON.stringify({ prompt }),
+  body: JSON.stringify({ prompt, ...(arg('mcp') ? { mcp: arg('mcp') } : {}) }),
 });
 const text = await res.text();
 console.log(`HTTP ${res.status} (${Date.now() - started} ms) via ${via}`);
