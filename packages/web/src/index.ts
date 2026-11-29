@@ -3,7 +3,7 @@
 // - ログイン: Cognito のマネージドログイン（認可コード + PKCE、機密クライアント）。トークンはサーバー側（DynamoDB）にだけ置き、
 //   ブラウザには HttpOnly の Cookie でセッション ID だけを渡す。
 // - /api/agent: ブラウザの AG-UI のリクエスト（RunAgentInput）に、ユーザーのアクセストークンを付けてエージェントへ転送し、
-//   SSE をそのまま流す。経路は via=gateway（AgentCore Gateway 経由）か via=runtime（Runtime を直接）。
+//   SSE をそのまま流す。経路は AgentCore Gateway 経由だけ（Runtime を直接呼ぶ経路との比較は済んだ。ノートの18節）。
 //
 // トークン、secret、Cookie の値はログに出さない。
 import http from 'node:http';
@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DynamoDBClient, GetItemCommand, PutItemCommand, DeleteItemCommand, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
+import { BedrockAgentCoreClient, CompleteResourceTokenAuthCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { CognitoIdentityProviderClient, DescribeUserPoolClientCommand, ListUserPoolClientsCommand } from '@aws-sdk/client-cognito-identity-provider';
 
 const env = (name: string) => { const v = process.env[name]; if (!v) throw new Error(`${name} is not set`); return v; };
@@ -30,13 +31,13 @@ const loadAgentUrls = () => {
     .catch((e) => { agentUrls = undefined; throw e; });
   return agentUrls;
 };
-const DEFAULT_VIA = process.env.AGENT_PATH ?? 'gateway';
 const SESSION_TTL_S = 8 * 3600;
 const PUBLIC_DIR = path.join(import.meta.dirname, 'public');
 
 const ddb = new DynamoDBClient({});
 const cip = new CognitoIdentityProviderClient({});
 const ssm = new SSMClient({});
+const agentcore = new BedrockAgentCoreClient({});
 
 // ---------- Cognito ----------
 let clientInfo: Promise<{ id: string; secret: string }> | undefined;
@@ -160,14 +161,13 @@ async function logout(req: http.IncomingMessage, res: http.ServerResponse) {
   res.writeHead(302, { Location: `${COGNITO_DOMAIN}/logout?${q}`, 'Set-Cookie': cookie('gk_sid', '', 0) }).end();
 }
 
-async function agent(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+async function agent(req: http.IncomingMessage, res: http.ServerResponse) {
   // 同じオリジンからのリクエストだけを受け付ける（SameSite=Lax に加えた CSRF 対策）
   if (req.headers.origin !== origin(req)) return json(res, 403, { error: 'cross-origin request' });
   const cur = await currentSession(req);
   if (!cur) return json(res, 401, { error: 'login required' });
-  const via = url.searchParams.get('via') ?? DEFAULT_VIA;
-  const target = (await loadAgentUrls())[via];
-  if (!target) return json(res, 400, { error: `unknown via ${via}` });
+  const target = (await loadAgentUrls()).gateway;
+  if (!target) return json(res, 500, { error: 'agent url not configured' });
 
   const raw = await readBody(req, 1_000_000);
   let input: Record<string, unknown>;
@@ -203,23 +203,78 @@ async function agent(req: http.IncomingMessage, res: http.ServerResponse, url: U
   res.writeHead(up.status, {
     'Content-Type': up.headers.get('content-type') ?? 'text/event-stream',
     'Cache-Control': 'no-cache',
-    'X-Gekko-Via': via,
     'X-Gekko-Upstream-Headers-Ms': String(firstByteMs),
   });
   let bytes = 0;
   try {
     if (up.body) for await (const chunk of up.body) { bytes += chunk.length; res.write(chunk); }
   } catch (e) {
-    console.error(JSON.stringify({ event: 'agent-stream-error', via, message: (e as Error).message }));
+    console.error(JSON.stringify({ event: 'agent-stream-error', message: (e as Error).message }));
   }
   res.end();
-  console.log(JSON.stringify({ event: 'agent', sub: cur.s.sub, via, status: up.status, threadId, upstreamHeadersMs: firstByteMs, totalMs: Date.now() - started, bytes }));
+  console.log(JSON.stringify({ event: 'agent', sub: cur.s.sub, status: up.status, threadId, upstreamHeadersMs: firstByteMs, totalMs: Date.now() - started, bytes }));
+}
+
+// 外部のサービスとの接続の状態を返す。エージェントに「メッセージが空の実行」を送り、Claude を呼ばずに状態だけを受け取る。
+async function connections(req: http.IncomingMessage, res: http.ServerResponse) {
+  const cur = await currentSession(req);
+  if (!cur) return json(res, 401, { error: 'login required' });
+  const target = (await loadAgentUrls()).gateway;
+  if (!target) return json(res, 500, { error: 'agent url not configured' });
+  // 状態の確認には、ユーザーごとに決まった Runtime のセッションを使う（会話のセッションとは分ける）
+  const userKey = crypto.createHash('sha256').update(cur.s.sub).digest('hex').slice(0, 16);
+  const threadId = `status-${userKey}`;
+  const up = await fetch(target, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cur.s.accessToken}`,
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+      'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': `status-${userKey}-${'0'.repeat(24)}`,
+    },
+    body: JSON.stringify({ threadId, runId: crypto.randomUUID(), messages: [], tools: [], context: [], state: {}, forwardedProps: {} }),
+  });
+  if (!up.ok) return json(res, up.status === 429 ? 429 : 502, { error: `agent returned ${up.status}` });
+  const found: unknown[] = [];
+  for (const line of (await up.text()).split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    try {
+      const e = JSON.parse(line.slice(5));
+      if (e.type === 'CUSTOM' && e.name === 'gekko.connection') found.push(e.value);
+    } catch { /* 読めない行は飛ばす */ }
+  }
+  json(res, 200, { connections: found });
+}
+
+// 3LO の同意のあとの戻り先。Identity が session_id を付けてブラウザをここへ戻す。
+// Cookie のセッションの持ち主のトークンで CompleteResourceTokenAuth を呼ぶ。同意を始めた人と違えば、Identity が拒否する。
+async function connectCallback(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+  const sessionUri = url.searchParams.get('session_id') ?? '';
+  const cur = await currentSession(req);
+  if (!cur) return page(res, 401, 'ログインしていません。元のタブでログインしてから、もう一度接続してください。');
+  if (!sessionUri) return page(res, 400, '接続の情報（session_id）がありません。');
+  try {
+    await agentcore.send(new CompleteResourceTokenAuthCommand({ sessionUri, userIdentifier: { userToken: cur.s.accessToken } }));
+  } catch (e) {
+    console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'rejected', error: (e as Error).name, message: (e as Error).message }));
+    // 原因を切り分けるため、エラーの文言と、戻り先に付いてきたパラメーターの名前（値は出さない）を表示する
+    const keys = [...url.searchParams.keys()].join(', ');
+    return page(res, 403, `接続を完了できませんでした（${(e as Error).name}: ${(e as Error).message}）。戻り先のパラメーター: ${keys}。session_id の先頭: ${sessionUri.slice(0, 34)}`);
+  }
+  console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'completed' }));
+  page(res, 200, 'GitHub に接続しました。このタブを閉じて、元のタブでもう一度送ってください。');
+}
+
+function page(res: http.ServerResponse, status: number, message: string) {
+  const esc = message.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'" })
+    .end(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>gekko agent</title><p>${esc}</p></html>`);
 }
 
 async function me(req: http.IncomingMessage, res: http.ServerResponse) {
   const cur = await currentSession(req);
   if (!cur) return json(res, 401, { error: 'login required' });
-  json(res, 200, { username: cur.s.username, sub: cur.s.sub, defaultVia: DEFAULT_VIA, vias: Object.keys(await loadAgentUrls()) });
+  json(res, 200, { username: cur.s.username, sub: cur.s.sub });
 }
 
 // ---------- 小物 ----------
@@ -257,7 +312,9 @@ const server = http.createServer((req, res) => {
     if (route === 'GET /callback') return callback(req, res, url);
     if (route === 'POST /logout') return logout(req, res);
     if (route === 'GET /api/me') return me(req, res);
-    if (route === 'POST /api/agent') return agent(req, res, url);
+    if (route === 'GET /connect/github/callback') return connectCallback(req, res, url);
+    if (route === 'GET /api/connections') return connections(req, res);
+    if (route === 'POST /api/agent') return agent(req, res);
     if (req.method === 'GET' && STATIC[url.pathname]) return serveStatic(res, STATIC[url.pathname]!);
     json(res, 404, { error: 'not found' });
   };

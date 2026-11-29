@@ -24,9 +24,46 @@ async function start() {
   form.method = 'post'; form.action = '/logout';
   const b = document.createElement('button'); b.textContent = 'ログアウト'; form.append(b);
   $('who').append(form);
-  for (const v of me.vias) $('via').append(new Option(v === 'gateway' ? 'Gateway 経由' : 'Runtime を直接', v, v === me.defaultVia, v === me.defaultVia));
   $('app').hidden = false;
   showThread();
+  refreshConnections();
+  // 同意のタブから戻ってきたら、状態を取り直す
+  window.addEventListener('focus', refreshConnections);
+  $('refresh').addEventListener('click', refreshConnections);
+}
+
+// つなぎ先の状態（エージェントが CUSTOM イベント gekko.connection で送る）を、つなぎ先ごとの行に表示する
+function showConnection(v) {
+  const id = `conn-${v.provider}`;
+  let el = document.getElementById(id);
+  if (!el) { el = document.createElement('div'); el.id = id; $('connection').append(el); }
+  el.textContent = '';
+  const name = v.provider === 'aws' ? 'AWS' : 'GitHub';
+  const labels = v.provider === 'aws'
+    ? { connected: `使用中（${v.access ?? ''}。運営者が許可）`, error: '使えません' }
+    : { connected: `接続済み（${v.login}）`, not_connected: '未接続', rejected: `使えません（${v.login ?? ''}）`, error: '確認できませんでした' };
+  el.append(`${name}: ${labels[v.status] ?? v.status}`);
+  if (v.reasons?.length) el.append(` — ${v.reasons.join('、')}`);
+  if (typeof v.authorizationUrl === 'string' && v.authorizationUrl.startsWith('https://')) {
+    const link = document.createElement('a');
+    link.href = v.authorizationUrl; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    link.textContent = v.status === 'rejected' ? '別のアカウントでつなぎ直す' : `${name} に接続`;
+    el.append(' ', link);
+  }
+}
+
+// 接続の状態を、メッセージを送らずに取り直す（ページを開いたとき、タブに戻ったとき、「更新」を押したとき）
+let refreshing = false;
+async function refreshConnections() {
+  if (refreshing) return;
+  refreshing = true;
+  $('connection').textContent = '確認中…';
+  try {
+    const r = await fetch('/api/connections');
+    $('connection').textContent = '';
+    if (r.ok) { for (const v of (await r.json()).connections) showConnection(v); }
+    else $('connection').textContent = `つなぎ先の状態を確認できませんでした（${r.status}）`;
+  } finally { refreshing = false; }
 }
 
 function showThread() { $('thread').textContent = `thread ${threadId.slice(0, 8)}`; }
@@ -41,10 +78,9 @@ $('form').addEventListener('submit', (ev) => {
   $('send').disabled = true;
   line('user', `> ${prompt}`);
   const out = line('assistant', '');
-  const via = $('via').value;
   messages.push({ id: crypto.randomUUID(), role: 'user', content: prompt });
 
-  const agent = new HttpAgent({ url: `/api/agent?via=${encodeURIComponent(via)}` });
+  const agent = new HttpAgent({ url: '/api/agent' });
   const started = performance.now();
   let firstEvent, firstText, text = '';
   const ms = () => Math.round(performance.now() - started);
@@ -55,12 +91,13 @@ $('form').addEventListener('submit', (ev) => {
       if (e.type === 'TOOL_CALL_START') line('tool', `🔧 ${e.toolCallName}`);
       if (e.type === 'TOOL_CALL_RESULT') line('tool', `   ↳ 結果 ${String(e.content ?? '').length} 文字`);
       if (e.type === 'RUN_ERROR') line('error', `エラー: ${e.message}`);
+      if (e.type === 'CUSTOM' && e.name === 'gekko.connection') showConnection(e.value ?? {});
     },
     error: (e) => { line('error', `エラー: ${e?.message ?? e}`); done(); },
     complete: () => { messages.push({ id: crypto.randomUUID(), role: 'assistant', content: text }); done(); },
   });
   function done() {
-    line('timing', `[${via}] 最初のイベント ${firstEvent ?? '-'} ms / 最初のテキスト ${firstText ?? '-'} ms / 全体 ${ms()} ms`);
+    line('timing', `最初のイベント ${firstEvent ?? '-'} ms / 最初のテキスト ${firstText ?? '-'} ms / 全体 ${ms()} ms`);
     $('send').disabled = false;
   }
 });

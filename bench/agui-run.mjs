@@ -31,12 +31,14 @@ export async function runOnce({ via, prompt, user = 'me', threadId = crypto.rand
   const events = [];
   let text = '';
   let error;
+  const customs = [];
   await new Promise((resolve) => {
     agent.run(input).subscribe({
       next: (e) => {
         events.push({ t: Date.now() - started, type: e.type, ...(e.toolCallName ? { tool: e.toolCallName } : {}) });
         if (e.type === 'TEXT_MESSAGE_CONTENT') text += e.delta;
         if (e.type === 'RUN_ERROR') error = e.message;
+        if (e.type === 'CUSTOM') customs.push({ name: e.name, value: e.value });
       },
       error: (e) => { error = e?.message ?? String(e); resolve(); },
       complete: resolve,
@@ -54,6 +56,8 @@ export async function runOnce({ via, prompt, user = 'me', threadId = crypto.rand
     events: events.length, counts,
     tools: events.filter((e) => e.type === 'TOOL_CALL_START').map((e) => e.tool),
     finished: events.some((e) => e.type === 'RUN_FINISHED'),
+    // 接続の状態（gekko.connection）。同意の URL は長いので、あるかどうかだけを出す。
+    connections: customs.filter((c) => c.name === 'gekko.connection').map(({ value: v }) => ({ ...v, authorizationUrl: v.authorizationUrl ? '(あり)' : undefined })),
     error, text,
     reply: { id: crypto.randomUUID(), role: 'assistant', content: text },
     messages,

@@ -23,10 +23,10 @@
 <div id="signin" hidden><a href="/login">Cognito でログイン</a></div>
 <main id="app" hidden>
   <p>
-    経路: <select id="via"></select>
     <button id="new" type="button">新しい会話</button>
     <span class="timing" id="thread"></span>
   </p>
+  <div class="timing"><div id="connection"></div><button id="refresh" type="button">つなぎ先の状態を更新</button></div>
   <div id="log"></div>
   <form id="form">
     <textarea id="prompt" placeholder="例: AWS MCP で、ap-northeast-1 の Lambda 関数を一覧してください"></textarea>

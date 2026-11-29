@@ -1,0 +1,8 @@
+{"scenario":"tool","round":1,"via":"gateway","totalMs":55945,"firstEventMs":6901,"firstTextMs":55258,"maxGapMs":36004,"events":28,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":2,"via":"gateway","totalMs":32409,"firstEventMs":5431,"firstTextMs":31945,"maxGapMs":14658,"events":28,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":3,"via":"gateway","totalMs":23867,"firstEventMs":5602,"firstTextMs":23344,"maxGapMs":9357,"events":28,"tools":1,"finished":true,"error":""}
+
+経路ごとの中央値（ms）
+{"scenario":"tool","via":"gateway","n":3,"ok":3,"firstEventMs":5602,"firstTextMs":31945,"totalMs":32409,"maxGapMs":14658}
+
+/home/akring/gekko_14/bench/results/agui-2026-11-29T15-14-35-210Z.csv

@@ -1,0 +1,4 @@
+scenario,round,via,totalMs,firstEventMs,firstTextMs,maxGapMs,events,tools,finished,error
+"tool",1,"gateway",57772,4768,57202,38974,29,1,true,""
+"tool",2,"gateway",34614,2745,34207,19830,29,1,true,""
+"tool",3,"gateway",21683,2613,21257,9503,29,1,true,""

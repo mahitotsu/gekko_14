@@ -437,3 +437,100 @@
 - AGUI の Runtime のロググループの保存期間を7日にした（サービスが作るので CDK の管理外）。
 - 古い JSON の呼び方のスクリプト（`scripts/invoke-agent.mjs`）を削除した。
 - 片付けたあとに、Gateway 経由と直接の両方で、AWS MCP のツールを使う実行と異常系を確かめ直した。
+
+## 20. 段階3: 外部のサービス（GitHub）を、照合してからつなぐ（実機、2026-11-29）
+
+### 構成
+- 照合に使うメールアドレス:
+  - Cognito のユーザーに、デモデータとして、管理者の操作で `email` と `email_verified: true` を付けた。プールは作り直していない。
+  - pre-token のトリガーで、アクセストークンに `email` と `email_verified` を入れた。
+  - クライアントの `writeAttributes` から `email` を外し、`keepOriginal: { email: true }` にした。CLI のクライアントから書き換えると `NotAuthorizedException` になった。
+- GitHub:
+  - 無料の Organization `gekko-14` と、そこにインストールした GitHub App。インストール先は、選んだリポジトリだけ。権限は、Contents（読み取り）、Issues（読み書き）、Metadata、Members（読み取り）、Email addresses（読み取り）。
+  - Identity の provider は `github`（`GithubOauth2`）。コールバックの URL は provider を作ったときに決まるので、仮の値で作ってから、本物の値に更新した。
+- 同意（3LO、`USER_FEDERATION`）は、エージェントの workload identity で行う。
+  - 同意がまだのときは、`authorizationUrl` を AG-UI の `CUSTOM` イベント（`gekko.connection`）で画面に送る。
+  - 戻り先は BFF の `/connect/github/callback`。BFF は、ログイン中の本人のトークンで `CompleteResourceTokenAuth` を呼ぶ。
+- 照合は、エージェントでトークンを使う前に毎回行う。条件は2つ。
+  - GitHub の確認済みのメールアドレスに、Cognito のメールアドレス（確認済み）がある。
+  - Organization `gekko-14` に所属している（`state: active`）。
+- GitHub の公式のリモートの MCP サーバー（`https://api.githubcopilot.com/mcp/`）を、エージェントの中継（`startBearerMcpProxy`）から直接呼ぶ。
+  - 付けるヘッダーは `X-MCP-Readonly: true` と `X-MCP-Toolsets: context,repos,issues`。
+  - 照合に通っていない間は、中継が「ツールのない MCP サーバー」として答える。
+- 画面は、メッセージを送らなくても、つなぎ先の状態を出す。
+  - ページを開いたとき、タブに戻ったとき、「更新」を押したときに取り直す。
+  - 取り直すときは、エージェントに「メッセージが空の実行」を送る。エージェントは Claude を呼ばずに、状態だけを返す。
+  - AWS（運営者が許可、同意は不要）も、同じイベントで状態を出す。
+
+### 結果
+- 同意のあと、GitHub App のユーザーのトークンで、GitHub の MCP サーバーを使えた（`get_file_contents` で README を読んだ）。
+  - 文書では確かめられなかったが、GitHub App のトークンは受け付けられた。
+- 照合: me（メールアドレスが一致し、所属もしている）は `connected` になった。許可する Organization を所属していない名前にすると、`rejected`（「許可した Organization に所属していない」）になった。
+- ユーザーの分離: other は、me が接続済みでも `not_connected` になり、同意の URL が返った。
+- 公開のリポジトリは、インストールしていなくても読める（GitHub の仕様）。インストールで絞られるのは、非公開のデータと書き込み。
+- ログ（エージェント、BFF）に、GitHub のトークン（`ghu_` など）、Claude のトークン、JWT の文字列は出ていなかった。
+
+### 文書からは読み取れなかったこと
+- **`CompleteResourceTokenAuth` の呼び出し元には、provider の client secret を読む権限が要る**。完了の処理で、Identity は呼び出し元（BFF）の権限で secret を読み、認可コードをトークンに交換する。権限がないと、`AccessDeniedException`（secret の読み取り）になる。
+- **同意を完了するトークンは、同意を始めたトークンと同じクライアントのものでなければならない**。同じユーザーでも、CLI のクライアントで始めて Web のクライアントで完了すると、`AccessDeniedException: Invalid or expired session` になった。同じクライアントなら完了できた。保管庫のトークン自体は、ユーザー（`sub`）ごとに置かれる（同意のあとは、どちらのクライアントのトークンでも使えた）。
+- **Runtime と Gateway が自動で作る workload identity は、ほかから使えない**。`GetWorkloadAccessTokenForJWT` が「WorkloadIdentity is linked to a service」で拒否される。そのため、接続の状態の確認も、エージェントの中で行う必要がある。
+- **`forceAuthentication: true` で呼ぶと、保管庫のトークンが消える**。照合に通らなかったときに、つなぎ直し用の URL を作る目的でこれを呼んだところ、トークンが消えた。保管庫から特定のユーザーのトークンを消す API はないので、照合に通らないトークンを捨てる手段として使える。
+- 同意の URL は1回だけ使え、10分で切れる。2回目に開くと「Invalid request」になる。
+- **Web Functions のログ**: 指定したロググループのほかに、名前の末尾に `.local` を付けたロググループにも書く。自前の実行ロールでは、両方への書き込みの権限が要る。権限がないと、ログは何も残らない。
+
+### GitHub の MCP を Gateway の背後に置く場合（比較、試作は削除した）
+- Gateway のパススルー（`protocolType: MCP`）に、`OAUTH`（`AUTHORIZATION_CODE`）で GitHub の provider を付けた。
+
+| 確かめること | 結果 |
+|---|---|
+| 同意の求め方 | 401 と、`WWW-Authenticate: Bearer authorization_uri="…"`（MCP の OAuth のやり方） |
+| ユーザーごとか | ユーザーごと。保管は Gateway の workload identity にひも付き、エージェントとは別に同意が要る |
+| 読み取りだけの制限 | 付けたヘッダー（`X-MCP-Readonly`）が届く。46個のツールが23個になり、書き込みは0個 |
+| トレース | `jwt.sub` ごとに、状態コード（200 / 401）が残る |
+| 照合 | **はさめない**。トークンは Gateway の中で使われる。インターセプターの入力にも、外向きのトークンは含まれない（文書による） |
+
+- 結論: **直接つなぐ**。Gateway には、ユーザーごとのトークン、トレース、レート制限がある。しかし、「同じ人だと確かめてから使わせる」を守れない。
+  - エージェントの保管庫のトークンで照合する組み合わせも採れない。Gateway とエージェントで保管庫が別なので、別々の GitHub アカウントで同意できてしまう。
+
+## 21. つなぎ先への中継を Gateway の背後に移し、エージェントの出口を Gateway に一本化する（実機、2026-11-30）
+
+### 理由
+- 17節と20節では、エージェントの中の中継から、AWS MCP Server と GitHub の MCP へ、Gateway を通らずに直接出ていた。これでは統制に一貫性がなく、野良の MCP と同じ形になる。
+- 一方、Gateway の外向きの認証だけでは、AWS ではユーザーの身元が消える（17節）。GitHub では照合をはさめない（20節）。
+- そこで、認証を付ける中継（connector）を、エージェントの中から Gateway の背後の Runtime に移した。
+
+### 構成
+```
+エージェント ─ユーザーの JWT─▶ Gateway ─JWT_PASSTHROUGH─▶ gekko_connector_aws（Runtime）── B5 + SigV4 ──▶ AWS MCP Server
+                                      └─JWT_PASSTHROUGH─▶ gekko_connector_github（Runtime）─ 3LO + 照合 + Bearer ─▶ GitHub の MCP
+```
+- コードは `packages/connectors`。共通の土台は `core.ts` で、つなぎ先ごとの部分が `aws.ts` と `github.ts`。
+  - 同じ .zip（約2.6MB）から、入口だけを変えて Runtime を2つ作った。ロールは、それぞれ自分の分の権限だけを持つ。
+  - B5 の中継の許可リストは、connector-aws のロールにした。
+- 中継の Runtime は HTTP プロトコルで、`/invocations` で MCP の JSON-RPC を受ける。Gateway の Runtime のターゲット（`aws-mcp`、`github-mcp`）として登録した。
+- 上流とのセッション（`Mcp-Session-Id`）は、中継のメモリで持つ。エージェントの側には、セッションのない MCP サーバーとして見せる。
+- 接続の状態は、中継が独自のメソッド `gekko/status` で返す。エージェントは、Gateway 経由で問い合わせる。
+- エージェントには、Gateway を呼ぶ薄いローカルの中継だけが残った。付けるのは、ユーザーの JWT と、つなぎ先ごとの Runtime のセッション ID だけ。エージェントのロールから、B5、GitHub の provider、secret の権限を外した。
+
+### 結果
+- 両方のつなぎ先が、Gateway を通して動いた。AWS MCP の `run_script` も、GitHub の `get_file_contents` も成功した。
+- CloudTrail には、ロールセッション名 `aws-mcp-<会話>`、`sourceIdentity` = ユーザーの `sub`、`invokedBy` = `aws-mcp.amazonaws.com` が残った。17節の区間②と同じ身元の残り方を、Gateway を通したまま保てた。
+- Gateway のトレースで、ターゲット（`aws-mcp`、`github-mcp`）ごとに、`jwt.sub` と状態コードが分かる。中継のログには、ユーザー、ツールの名前、上流の状態コードが残る。
+- GitHub は、中継の身元（workload identity）でつなぎ直す必要があった。保管庫が、身元ごとに分かれるため。
+- 速さ（ツールを1回呼ぶ実行、各3回の中央値、毎回新しい会話）:
+
+| 形 | 最初のイベント | 全体 |
+|---|---|---|
+| 前（エージェントから直接） | 2.7秒 | 34.6秒 |
+| 後（Gateway の背後の中継） | 5.6秒 | 32.4秒 |
+
+  - 全体の差は、Claude の応答のばらつきの範囲。
+  - 最初のイベントが遅れたのは、実行の初めに、2つのつなぎ先の状態を確かめるため（毎回、中継の Runtime を冷えた状態から起動する）。
+  - CSV: `bench/results/` の `connector-before.log`、`connector-after.log` に対応するもの。
+- ログ（エージェント、中継）に、トークン（`ghu_`、`sk-ant`、JWT）と認証情報の文字列は出ていなかった。
+
+### 気づいたこと
+- **Runtime のセッションは一度に1件ずつしか処理しない**。Claude Code は MCP のリクエストを並行して送ることがあり、同じ中継のセッションに同時に届くと、409 になった。
+  - エージェントの中継で、同じつなぎ先へは1件ずつ順に送る形にした（応答の本文を受け取り終わるまで次を待つ）。409 のときは、少し待ってやり直す。直したあとは、409 は出なかった。
+- Claude Code が最初に送る `server/discover` に、GitHub の MCP サーバーはエラーを返す。Runtime はそれを 424 に変える。Claude Code は無視して進むので、害はない。
+- エージェントの身元に許可していた戻り先の URL は外した。エージェントの保管庫には、古い GitHub のトークンが残っている。これを消す API はないが、使う処理はもうない。

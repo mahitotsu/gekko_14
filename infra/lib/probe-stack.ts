@@ -29,6 +29,9 @@ export class ProbeStack extends cdk.Stack {
       featurePlan: cognito.FeaturePlan.ESSENTIALS,
       selfSignUpEnabled: false,
       signInAliases: { username: true },
+      // 段階3: メールアドレスを、外部のサービスとの照合に使う。書き換えるときは、新しい値の確認が済むまで古い値を有効にしておく。
+      autoVerify: { email: true },
+      keepOriginal: { email: true },
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
@@ -45,10 +48,13 @@ export class ProbeStack extends cdk.Stack {
     });
 
     // 利用者（自分）が CLI からログインするためのクライアント
+    // クライアントからは email を書き換えさせない（照合に使うため）。書き込みを許すのは nickname だけ。
+    const writeOnlyNickname = new cognito.ClientAttributes().withStandardAttributes({ nickname: true });
     const userClient = userPool.addClient('UserClient', {
       userPoolClientName: 'user-cli',
       generateSecret: false,
       authFlows: { userPassword: true },
+      writeAttributes: writeOnlyNickname,
       accessTokenValidity: cdk.Duration.minutes(60),
       idTokenValidity: cdk.Duration.minutes(60),
     });
@@ -63,6 +69,7 @@ export class ProbeStack extends cdk.Stack {
       allowedOAuthScopes: ['agent/act'],
       explicitAuthFlows: ['ALLOW_TOKEN_EXCHANGE_DELEGATION', 'ALLOW_REFRESH_TOKEN_AUTH'],
       supportedIdentityProviders: ['COGNITO'],
+      writeAttributes: ['nickname'],
     });
     agentClient.node.addDependency(resourceServer);
 
@@ -156,6 +163,18 @@ export class ProbeStack extends cdk.Stack {
       }),
     });
 
+    // つなぎ先への中継（connector）の Runtime のロール。B5 の中継の許可リストに入れるため先に作る。
+    const runtimeRole = (id: string) => new iam.Role(this, id, {
+      assumedBy: new iam.ServicePrincipal('bedrock-agentcore.amazonaws.com', {
+        conditions: {
+          StringEquals: { 'aws:SourceAccount': this.account },
+          ArnLike: { 'aws:SourceArn': `arn:aws:bedrock-agentcore:${this.region}:${this.account}:*` },
+        },
+      }),
+    });
+    const connectorAwsRole = runtimeRole('ConnectorAwsRole');
+    const connectorGithubRole = runtimeRole('ConnectorGithubRole');
+
     // 中継: 送り元（Identity）を STS の JWT で識別し、subject_token_type を付け直して Cognito に渡す
     const b5Relay = new lambda.Function(this, 'B5Relay', {
       runtime: lambda.Runtime.NODEJS_22_X,
@@ -171,8 +190,8 @@ export class ProbeStack extends cdk.Stack {
         COGNITO_CLIENT_ID: agentClient.ref,
         // 送り元の識別: STS の outbound web identity federation の issuer（アカウントごと。cdk の -c assertionIssuer=... で渡す）
         ASSERTION_ISSUER: this.node.tryGetContext('assertionIssuer') ?? '',
-        // 受け付ける呼び出し元: エージェントの Runtime のロール（Identity がこのロールのために STS の JWT を取得する）
-        ALLOWED_PRINCIPALS: agentRole.roleArn,
+        // 受け付ける呼び出し元: AWS のつなぎ先の中継（connector-aws）の Runtime のロール（Identity がこのロールのために STS の JWT を取得する）
+        ALLOWED_PRINCIPALS: connectorAwsRole.roleArn,
         ASSERTION_ISSUER_ACCOUNT: this.account,
         ALLOW_BASIC: 'false',
       },
@@ -214,19 +233,7 @@ export class ProbeStack extends cdk.Stack {
       actions: ['secretsmanager:GetSecretValue'],
       resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/apikey/${subscriptionProvider}-*`],
     }));
-    // B5: Identity の OBO（b5-obo の provider だけ）と、Identity が中継に送る STS の JWT の取得
-    agentRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['bedrock-agentcore:GetResourceOauth2Token'],
-      resources: [
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
-        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/oauth2credentialprovider/b5-obo`,
-      ],
-    }));
-    agentRole.addToPolicy(new iam.PolicyStatement({ actions: ['sts:GetWebIdentityToken'], resources: ['*'] }));
-
-    // 区間②（AWS MCP Server）は Gateway を通さずに直接呼ぶ。Gateway を通す方式は試して削除した（ノートの17節）。
+    // エージェントは、つなぎ先へ Gateway を通してだけ出る。B5、GitHub の provider、secret の権限は、つなぎ先の中継のロールに置く。
 
     const agentRuntimeProps = {
       roleArn: agentRole.roleArn,
@@ -245,10 +252,8 @@ export class ProbeStack extends cdk.Stack {
       environmentVariables: {
         SUBSCRIPTION_PROVIDER: subscriptionProvider,
         MAX_TURNS: '6',
-        B5_PROVIDER: 'b5-obo',
-        B5_AUDIENCE: awsRoleAudience,
-        B5_ROLE_ARN: b5Role.roleArn,
-        MCP_MODE: 'direct',
+        // つなぎ先（AWS MCP、GitHub の MCP）へは、この Gateway のターゲット（aws-mcp、github-mcp）を通してだけ出る
+        CONNECTOR_GATEWAY_URL: gateway.attrGatewayUrl,
       },
       lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
     };
@@ -260,12 +265,12 @@ export class ProbeStack extends cdk.Stack {
       actions: ['bedrock-agentcore:InvokeAgentRuntime'],
       resources: [agentRuntime.attrAgentRuntimeArn, `${agentRuntime.attrAgentRuntimeArn}/*`],
     }));
-    // 統制: Cognito のユーザー（sub）ごとのレート制限（1分3回で効くことを確かめたあと、比較の邪魔にならない値にした）
+    // 統制: Cognito のユーザー（sub）ごとのレート制限（1分3回で効くことを確かめたあと、つなぎ先の呼び出しも数に入るので1分120回にした）
     new agentcore.CfnGatewayRateLimit(this, 'GatewayPerUserLimit', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,
       description: 'per Cognito user',
       dimensionKeys: ['$.context.jwt.sub'],
-      entries: [{ dimensions: { '$.context.jwt.sub': '*' }, requests: [{ rate: 30, period: 'minute' }] }],
+      entries: [{ dimensions: { '$.context.jwt.sub': '*' }, requests: [{ rate: 120, period: 'minute' }] }],
     });
     // 可観測性: Gateway のログを CloudWatch Logs へ（リクエストとレスポンスの本文も残るので、保存期間は1日）
     const gatewayLogs = new logs.LogGroup(this, 'GatewayLogs', {
@@ -310,6 +315,73 @@ export class ProbeStack extends cdk.Stack {
     agentTarget.node.addDependency(gatewayRole);
     new cdk.CfnOutput(this, 'AgentRuntimeArn', { value: agentRuntime.attrAgentRuntimeArn });
 
+    // ---------- 段階3: つなぎ先への中継（connector）。Gateway の背後に置き、エージェントの出口を Gateway に一本化する ----------
+    // 同じ .zip から、入口だけを変えて Runtime を2つ作る。ロールはそれぞれ自分の分の権限だけを持つ。
+    const connectorCode = new s3assets.Asset(this, 'ConnectorCode', { path: path.join(__dirname, '../../packages/connectors/.build') });
+    const vault = (provider: string) => [
+      `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+      `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
+      `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
+      `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/oauth2credentialprovider/${provider}`,
+    ];
+    for (const role of [connectorAwsRole, connectorGithubRole]) {
+      connectorCode.grantRead(role);
+      role.addToPolicy(new iam.PolicyStatement({
+        actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams', 'logs:DescribeLogGroups'],
+        resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*`],
+      }));
+      role.addToPolicy(new iam.PolicyStatement({ actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'cloudwatch:PutMetricData'], resources: ['*'] }));
+    }
+    // connector-aws: B5（Identity の OBO は b5-obo の provider だけ。Identity が中継に送る STS の JWT の取得）
+    connectorAwsRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:GetWorkloadAccessToken', 'bedrock-agentcore:GetWorkloadAccessTokenForJWT', 'bedrock-agentcore:GetResourceOauth2Token'],
+      resources: vault('b5-obo'),
+    }));
+    connectorAwsRole.addToPolicy(new iam.PolicyStatement({ actions: ['sts:GetWebIdentityToken'], resources: ['*'] }));
+    // connector-github: GitHub の 3LO（github の provider だけ）と、Identity が代わりに読む client secret
+    connectorGithubRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:GetWorkloadAccessToken', 'bedrock-agentcore:GetWorkloadAccessTokenForJWT', 'bedrock-agentcore:GetResourceOauth2Token'],
+      resources: vault('github'),
+    }));
+    connectorGithubRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/oauth2/github-*`],
+    }));
+    const connectorRuntime = (id: string, name: string, role: iam.Role, entry: string, env: Record<string, string>) => {
+      const rt = new agentcore.CfnRuntime(this, id, {
+        agentRuntimeName: name,
+        roleArn: role.roleArn,
+        protocolConfiguration: 'HTTP',
+        networkConfiguration: { networkMode: 'PUBLIC' },
+        agentRuntimeArtifact: { codeConfiguration: { code: { s3: { bucket: connectorCode.s3BucketName, prefix: connectorCode.s3ObjectKey } }, runtime: 'NODE_22', entryPoint: [entry] } },
+        authorizerConfiguration: { customJwtAuthorizer: { discoveryUrl, allowedClients: [userClient.userPoolClientId] } },
+        requestHeaderConfiguration: { requestHeaderAllowlist: ['Authorization'] },
+        environmentVariables: env,
+        lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
+      });
+      rt.node.addDependency(role);
+      return rt;
+    };
+    const connectorAws = connectorRuntime('ConnectorAwsRuntime', 'gekko_connector_aws', connectorAwsRole, 'aws-main.js', {
+      B5_PROVIDER: 'b5-obo', B5_AUDIENCE: awsRoleAudience, B5_ROLE_ARN: b5Role.roleArn,
+    });
+    const connectorGithub = connectorRuntime('ConnectorGithubRuntime', 'gekko_connector_github', connectorGithubRole, 'github-main.js', {
+      GITHUB_PROVIDER: 'github', GITHUB_ORG: this.node.tryGetContext('githubOrg') ?? '',
+    });
+    gatewayRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:InvokeAgentRuntime'],
+      resources: [connectorAws, connectorGithub].flatMap((rt) => [rt.attrAgentRuntimeArn, `${rt.attrAgentRuntimeArn}/*`]),
+    }));
+    for (const [id, name, rt] of [['AwsMcpTarget', 'aws-mcp', connectorAws], ['GithubMcpTarget', 'github-mcp', connectorGithub]] as const) {
+      new agentcore.CfnGatewayTarget(this, id, {
+        gatewayIdentifier: gateway.attrGatewayIdentifier,
+        name,
+        targetConfiguration: { http: { agentcoreRuntime: { arn: rt.attrAgentRuntimeArn, qualifier: 'DEFAULT' } } },
+        credentialProviderConfigurations: [{ credentialProviderType: 'JWT_PASSTHROUGH' }],
+      }).node.addDependency(gatewayRole);
+    }
+    new cdk.CfnOutput(this, 'ConnectorGithubRuntimeArn', { value: connectorGithub.attrAgentRuntimeArn });
+
     // ---------- Web アプリ（BFF、Lambda Web Functions） ----------
     // ブラウザ → BFF（Cognito のマネージドログイン、セッションは DynamoDB）→ エージェント（Gateway 経由か、Runtime を直接）
     const sessions = new dynamodb.TableV2(this, 'WebSessions', {
@@ -318,13 +390,13 @@ export class ProbeStack extends cdk.Stack {
       timeToLiveAttribute: 'ttl',
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
-    // エージェントの URL（BFF は名前で読む。BFF → Gateway → Cognito のクライアント → BFF の参照の輪を避ける）
+    // エージェントの URL（BFF は名前で読む。BFF → Gateway → Cognito のクライアント → BFF の参照の輪を避ける）。
+    // Web アプリは Gateway 経由だけを使う（Runtime を直接呼ぶ経路との比較は済んだ。ノートの18節）。
     const webConfigName = '/gekko/web/agent-urls';
     new ssm.StringParameter(this, 'WebAgentUrls', {
       parameterName: webConfigName,
       stringValue: cdk.Fn.join('', [
-        '{"gateway":"https://', gateway.attrGatewayIdentifier, '.gateway.bedrock-agentcore.', this.region, '.amazonaws.com/agent/invocations",',
-        '"runtime":"https://bedrock-agentcore.', this.region, '.amazonaws.com/runtimes/', cdk.Fn.join('%3A', cdk.Fn.split(':', cdk.Fn.join('%2F', cdk.Fn.split('/', agentRuntime.attrAgentRuntimeArn)))), '/invocations?qualifier=DEFAULT"}',
+        '{"gateway":"https://', gateway.attrGatewayIdentifier, '.gateway.bedrock-agentcore.', this.region, '.amazonaws.com/agent/invocations"}',
       ]),
     });
     const webClientName = 'web-bff';
@@ -332,6 +404,12 @@ export class ProbeStack extends cdk.Stack {
     sessions.grant(webRole, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:UpdateItem');
     webRole.addToPolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUserPoolClients', 'cognito-idp:DescribeUserPoolClient'], resources: [userPool.userPoolArn] }));
     webRole.addToPolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${webConfigName}`] }));
+    // 自前のロールを渡すと CDK はログの権限を足さないので、ここで足す。
+    // Web Functions は、指定したロググループと、名前の末尾に .local を付けたロググループの両方に書く。
+    const webLogs = new logs.LogGroup(this, 'WebLogGroup', { logGroupName: '/aws/lambda/web/gekko-probe-web', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY });
+    const webLogsLocal = new logs.LogGroup(this, 'WebLogGroupLocal', { logGroupName: '/aws/lambda/web/gekko-probe-web.local', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY });
+    webLogs.grantWrite(webRole);
+    webLogsLocal.grantWrite(webRole);
     const web = new lambda.WebFunction(this, 'Web', {
       code: lambda.WebFunctionCode.fromAssetToManagedBucket(path.join(__dirname, '../../packages/web/.build')),
       runtime: lambda.WebFunctionRuntime.NODEJS_24_X,
@@ -344,18 +422,38 @@ export class ProbeStack extends cdk.Stack {
         WEB_CLIENT_NAME: webClientName,
         SESSION_TABLE: sessions.tableName,
         CONFIG_PARAMETER: webConfigName,
-        AGENT_PATH: 'gateway',
         // BFF はエージェントの URL をメモリに持つ。接続先を変えたら、この値を上げて新しい版にする。
-        AGENT_URLS_REVISION: '2',
+        AGENT_URLS_REVISION: '6',
       },
-      logGroup: new logs.LogGroup(this, 'WebLogs', { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY }),
+      logGroup: webLogs,
     });
     const webOrigin = `https://${web.endpoint.domainName}`;
+    // 段階3: GitHub の中継の戻り先（BFF）。許可する Organization は、デプロイのときに -c githubOrg=<名前> で渡す。
+    connectorGithub.environmentVariables = {
+      ...(connectorGithub.environmentVariables as Record<string, string>),
+      CONNECT_RETURN_URL: `${webOrigin}/connect/github/callback`,
+    };
+    // BFF が、3LO の同意を完了させる（セッションの結びつけ）。
+    // 完了の処理で、Identity は呼び出し元（BFF）の権限で、GitHub の provider の client secret を読み、認可コードをトークンに交換する。
+    webRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/oauth2/github-*`],
+    }));
+    webRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:CompleteResourceTokenAuth'],
+      resources: [
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:workload-identity-directory/default/workload-identity/*`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default`,
+        `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/*`,
+      ],
+    }));
 
     // BFF 用の機密クライアント（認可コード + PKCE）
     const webClient = userPool.addClient('WebClient', {
       userPoolClientName: webClientName,
       generateSecret: true,
+      writeAttributes: writeOnlyNickname,
       authFlows: {},
       oAuth: {
         flows: { authorizationCodeGrant: true },
@@ -377,7 +475,7 @@ export class ProbeStack extends cdk.Stack {
     // Gateway とエージェントの Runtime で、BFF のクライアントのトークンも受け付ける
     const allowed = [userClient.userPoolClientId, webClient.userPoolClientId];
     gateway.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
-    agentRuntime.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
+    for (const rt of [agentRuntime, connectorAws, connectorGithub]) rt.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
     new cdk.CfnOutput(this, 'WebUrl', { value: webOrigin });
 
     // ---------- 出力 ----------
