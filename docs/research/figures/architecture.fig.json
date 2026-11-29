@@ -1,0 +1,121 @@
+{
+  "kind": "grid",
+  "title": "段階1の構成と、Gateway を通す区間（構成図）",
+  "desc": "利用者はブラウザから Web アプリにログインし、Web アプリはユーザーの JWT を付けて Gateway 経由でエージェントを呼ぶ。エージェントは Identity から setup-token とユーザーのロールセッションを得て、推論は Anthropic へ、ツールは AWS MCP Server へ、どちらも Gateway を通さずに直接つなぐ。",
+  "nodes": [
+    {
+      "id": "user",
+      "row": 0,
+      "col": 0,
+      "shape": "actor",
+      "lines": [
+        "利用者",
+        "ブラウザ"
+      ]
+    },
+    {
+      "id": "web",
+      "row": 0,
+      "col": 1,
+      "lines": [
+        "Web アプリ（BFF）",
+        "Lambda Web Functions"
+      ]
+    },
+    {
+      "id": "cognito",
+      "row": 1,
+      "col": 0,
+      "lines": [
+        "Cognito",
+        "ログインと交換"
+      ]
+    },
+    {
+      "id": "gw",
+      "row": 0,
+      "col": 2,
+      "cls": "k1",
+      "lines": [
+        "AgentCore Gateway",
+        "JWT、レート制限、トレース"
+      ]
+    },
+    {
+      "id": "agent",
+      "row": 1,
+      "col": 2,
+      "lines": [
+        "エージェント",
+        "Runtime（AGUI）+ Agent SDK"
+      ]
+    },
+    {
+      "id": "identity",
+      "row": 1,
+      "col": 1,
+      "lines": [
+        "AgentCore Identity",
+        "setup-token、OBO"
+      ]
+    },
+    {
+      "id": "anthropic",
+      "row": 1,
+      "col": 3,
+      "lines": [
+        "Anthropic",
+        "推論（サブスクリプション）"
+      ]
+    },
+    {
+      "id": "mcp",
+      "row": 2,
+      "col": 2,
+      "lines": [
+        "AWS MCP Server",
+        "ユーザーのロールセッション"
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from": "user",
+      "to": "web",
+      "label": "Cookie で操作"
+    },
+    {
+      "from": "web",
+      "to": "cognito",
+      "label": "PKCE でログイン"
+    },
+    {
+      "from": "web",
+      "to": "gw",
+      "label": "JWT を付ける"
+    },
+    {
+      "from": "gw",
+      "to": "agent",
+      "label": "JWT をそのまま"
+    },
+    {
+      "from": "agent",
+      "to": "identity",
+      "label": "取り出す"
+    },
+    {
+      "from": "agent",
+      "to": "anthropic",
+      "label": "直接",
+      "dashed": true
+    },
+    {
+      "from": "agent",
+      "to": "mcp",
+      "label": "直接（SigV4）",
+      "dashed": true
+    }
+  ],
+  "note": "矢印は要求の向き。実線は Gateway を通す経路とその手前、破線は Gateway を通さない経路。Identity から中継を経た Cognito とのトークン交換は省いた。"
+}
