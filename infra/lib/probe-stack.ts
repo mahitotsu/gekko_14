@@ -317,6 +317,20 @@ export class ProbeStack extends cdk.Stack {
       deliverySourceName: gatewayLogSource.name,
       deliveryDestinationArn: gatewayLogDestination.attrArn,
     }).addDependency(gatewayLogSource);
+    // トレース（X-Ray、Transaction Search で aws/spans に入る）。レート制限の判定に使った値（sub）などが、スパンの属性に入る。
+    const gatewayTraceSource = new logs.CfnDeliverySource(this, 'GatewayTraceSource', {
+      name: 'gekko-probe-gateway-traces',
+      logType: 'TRACES',
+      resourceArn: gateway.attrGatewayArn,
+    });
+    const gatewayTraceDestination = new logs.CfnDeliveryDestination(this, 'GatewayTraceDestination', {
+      name: 'gekko-probe-gateway-traces',
+      deliveryDestinationType: 'XRAY',
+    });
+    new logs.CfnDelivery(this, 'GatewayTraceDelivery', {
+      deliverySourceName: gatewayTraceSource.name,
+      deliveryDestinationArn: gatewayTraceDestination.attrArn,
+    }).addDependency(gatewayTraceSource);
 
     const agentTarget = new agentcore.CfnGatewayTarget(this, 'AgentTarget', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,

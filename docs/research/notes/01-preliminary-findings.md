@@ -369,6 +369,19 @@
 - 当面は、BFF とエージェントのログ（`sub`、スレッド、時間）と、Gateway のリクエスト ID で突き合わせる。
 - メトリクス（`AWS/Bedrock-AgentCore`）には `Invocations`、`Throttles`、`Latency`、`Duration`、`UserErrors`、`SystemErrors` がある。
 
+### 可観測性: Gateway のトレース（`TRACES` を X-Ray へ、Transaction Search で `aws/spans` に入る）
+- このアカウントでは、Transaction Search がすでに有効だった（索引の対象は 100%。以前からの設定で、変えていない）。
+- Gateway のトレースの配信（`CfnDeliverySource` の `logType: TRACES` → `CfnDeliveryDestination` の `XRAY`）を CDK に足した。
+- 1件のリクエストに数個のスパンができる。同じトレース ID で結びつけると、次のものが取れた。
+  - **ユーザー**: `jwt.sub`、`jwt.iss`、`jwt.scope`、`jwt.token_use`、`auth.inbound.authorizer_type`。JWT そのものは入っていなかった。
+  - **レート制限の判定**: `aws.agentcore.gateway.throttle.customer.decision`（`allowed` / `throttled`）、`resolved_values`（判定に使った `sub`）、`limit_key`、`matched_entry`。
+  - **時間**: `overhead_latency_ms`（Gateway 自身の処理）、`latency_ms`、`target.network_latency_ms`、ターゲットの状態コード。
+- 10件を送った結果、トレースでは me が6件許可・2件 throttled、other が2件許可だった（クライアント側の結果と一致）。
+- Gateway 自身の処理時間は 6〜17ミリ秒（8件）。区間①の比較で遅れが見えなかったことと合う。
+- **ログには残らないユーザーと 429 が、トレースには残る**。ユーザーごとの監査や利用状況の把握は、トレース（`aws/spans`）を使う。
+
 ### 区間①の結論（段階1の時点）
 - **Gateway を通す**。遅れは測れないほど小さく、ストリーミングも会話の続きも壊れない。ユーザーごとのレート制限が、Runtime の手前で効く。
-- 足りないところ: Gateway のログにユーザーが残らないこと、レート制限がおおよそであること。前者はアプリのログとトレースで補い、後者は台帳で補う。
+- 足りないところ:
+  - Gateway のログにユーザーが残らない。トレースで補える（`jwt.sub` とレート制限の判定が残る）。
+  - レート制限がおおよそである。台帳（段階2）で補う。
