@@ -1,0 +1,18 @@
+// Cognito の pre-token-generation トリガー（V2）。
+// AssumeRoleWithWebIdentity で SourceIdentity とセッションタグを付けるための claim を、ID トークンとアクセストークンに入れる。
+// 平らな形（https://aws.amazon.com/tags/principal_tags/<Key>）を使う。
+export const handler = async (event) => {
+  const sub = event.request.userAttributes.sub;
+  const claims = {
+    'https://aws.amazon.com/source_identity': sub,
+    'https://aws.amazon.com/tags/principal_tags/user': sub,
+  };
+  console.log(JSON.stringify({ triggerSource: event.triggerSource, clientId: event.callerContext?.clientId, version: event.version }));
+  event.response = {
+    claimsAndScopeOverrideDetails: {
+      idTokenGeneration: { claimsToAddOrOverride: claims },
+      accessTokenGeneration: { claimsToAddOrOverride: claims },
+    },
+  };
+  return event;
+};

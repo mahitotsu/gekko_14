@@ -1,0 +1,263 @@
+# 事前調査の記録（計画の手順 1-0）
+
+調べた日: 2026-11-29。公式文書を読んで分かったことと、実機で確かめる必要があることを分けて書く。レポート本体（`docs/research/gateway-centric-claude-agent.md`）を書くときの根拠にする。
+
+## 1. Cognito のトークン交換（候補 B3 の前提）
+
+- Cognito のユーザープールは、RFC 8693 のトークン交換に対応している（`GetDerivedToken`、またはトークンエンドポイントで `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`）。
+  - 条件: Essentials か Plus の機能プラン。アプリクライアントで `ALLOW_TOKEN_EXCHANGE_IMPERSONATION` か `ALLOW_TOKEN_EXCHANGE_DELEGATION` を有効にする。有効でなければ `OperationNotEnabledException` になる。
+  - リフレッシュトークンは発行されない。`may_act` claim の発行や評価はしない。
+  - 出典: https://docs.aws.amazon.com/cognito/latest/developerguide/cognito-user-pools-token-exchange.html
+- **食い違い**: トークンエンドポイントのページ（token-endpoint.html）には、grant が `authorization_code`、`refresh_token`、`client_credentials` の3つしか書かれていない。機能別のページのほうが新しく、具体的なので、そちらを採る。ただし実機で確かめる。
+- RFC 7523（jwt-bearer）に対応しているという記述は見つからなかった。
+
+→ B3 の交換サーバーには、自作のものを置かずに **Cognito 自身を使える見込み**がある。AgentCore Identity には Custom OAuth2 credential provider（`grantType: TOKEN_EXCHANGE`）として登録する。
+
+## 2. Web identity で AWS のロールセッションを得る（B2 と B3 の後半）
+
+- `AssumeRoleWithWebIdentity` の `WebIdentityToken` には、ID トークンかアクセストークンを渡せる。IAM の OIDC プロバイダーは `aud` が Audience と一致することを求める。Cognito のアクセストークンには `aud` がなく、代わりに `client_id` が入る。そのため **ID トークンなら合う**と推測できる（文書に明記はない）。交換後のトークンの `aud` も実機で確かめる。
+- Cognito のユーザープールを、カスタムの IAM OIDC プロバイダーとして登録できるかどうかは、文書に明記がない。実機で確かめる。
+- `SourceIdentity` は claim `https://aws.amazon.com/source_identity` で付く。値は2〜256文字。信頼ポリシーに `sts:SetSourceIdentity` が要る。
+- セッションタグは claim `https://aws.amazon.com/tags`（入れ子の形）か、`https://aws.amazon.com/tags/principal_tags/<Key>`（平らな形）で付く。信頼ポリシーに `sts:TagSession` が要る。入れ子の形の例は値が配列になっていて、本文の説明（値は1つの文字列）と食い違う。**平らな形で試す**。
+- Cognito では、pre-token-generation（V2 以降。アクセストークンも変更できる）で、これらの claim を入れる。
+
+## 3. IAM の outbound web identity federation（`AWS_IAM_ID_TOKEN_JWT` の前提）
+
+- `iam:EnableOutboundWebIdentityFederation` を有効にすると、アカウント内の IAM プリンシパルが `sts:GetWebIdentityToken` で、AWS が署名した JWT を得られるようになる。アカウントごとの issuer（`https://<id>.tokens.sts.global.api.aws`）も作られる。
+- JWT の `sub` は、呼び出し元の ARN。`SubjectMode=OriginIdentity` を指定すると、元の人やワークロードになる。
+- アカウント全体で有効になる機能なので、有効にする前にユーザーに確認する。B3 の actor は、まず M2M（Cognito のクライアントクレデンシャル）で試し、この機能は使わずに済ませる。
+
+## 4. Gateway の HTTP ターゲット
+
+- 呼び出しの URL は次の形。
+  - パススルー: `https://{gatewayId}.gateway.bedrock-agentcore.{region}.amazonaws.com/{targetName}/{path}`
+  - Runtime: 同じホストの `/{targetName}/invocations`（POST）
+- SSE は Runtime ターゲットで使えると明記されている。パススルーで使えるかは書かれていない。WebSocket についての記述はない。
+- パススルーの `protocolType` は `MCP` / `A2A` / `INFERENCE` / `CUSTOM` のどれか。Gateway はプロトコルの変換をしない。`protocolType` は可観測性とポリシーの評価に使われる。
+- 外への認証:
+  - `GATEWAY_IAM_ROLE`: `iamCredentialProvider.service` / `region` を指定して署名する。
+  - `CALLER_IAM_CREDENTIALS`: 呼び出し元の IAM で SigV4 署名する。受け付け側が `AWS_IAM` か `AUTHENTICATE_ONLY` のときだけ使える。AgentCore CLI では設定できないので、AWS CLI か API で設定する。
+  - `JWT_PASSTHROUGH`、`OAUTH`、`API_KEY` もある。
+- 書かれていないこと: ヘッダーをどう転送するか（とくに `Authorization`）、リクエストの時間の上限、`CALLER_IAM_CREDENTIALS` で署名するときのサービス名。いずれも実機で確かめる。
+
+## 5. Claude Code を Gateway 経由にする条件（区間③）
+
+- `ANTHROPIC_BASE_URL` を Gateway に向けるだけなら、サブスクリプションのログイン（`CLAUDE_CODE_OAUTH_TOKEN`）がそのまま使われる。その場合、Gateway は **`Authorization` と `anthropic-beta`（OAuth を示す値）をそのまま転送する必要がある**。転送しないと 401 になる（https://code.claude.com/docs/en/llm-gateway ）。
+- 必要なエンドポイントは `/v1/messages`（必須）と `/v1/messages/count_tokens`（任意）。レスポンスをバッファすると、Claude Code が止まる。
+- **衝突**: Gateway の受け付け側の JWT 認証も `Authorization` ヘッダーを使う。`AWS_IAM` で受け付ける場合も、SigV4 は `Authorization` を使う。サブスクリプションのトークンと Gateway の認証が、同じヘッダーを取り合う。
+  - 回避策の候補: Gateway の認証用のトークンを別のヘッダーで受け付けられるか（`ANTHROPIC_CUSTOM_HEADERS` で付ける）を確かめる。できなければ、③の段階1は「Gateway を通せない」と結論する。段階2の Bedrock では、`CLAUDE_CODE_SKIP_BEDROCK_AUTH` と `ANTHROPIC_AUTH_TOKEN`（JWT）で Gateway の推論ターゲットに向けられる見込みがある。
+- Bedrock の形式で使うエンドポイントは `/model/{model}/invoke`、`/model/{model}/invoke-with-response-stream`、`/model/{model}/count-tokens`。
+
+## 6. 実行環境
+
+| 観点 | AgentCore Runtime | Lambda Web Functions |
+|---|---|---|
+| 1回の時間 | セッションは最長8時間。15分操作がないと終了する | 1リクエスト最長900秒（15分）。ストリームも全体でこの上限 |
+| 分離 | セッションごとに専用の microVM（CPU、メモリ、ファイルを分離し、終了時に消去） | 1つの環境が同時に複数のリクエストを処理する（既定は64。1〜128で設定でき、1 にすれば実質的に分離できる） |
+| 成果物 | ARM64 のコンテナ | .zip のみ（コンテナについての記述はない）。Arm64 のみ |
+| 受け付けの認証 | JWT（Cognito）の authorizer が組み込まれている | `IamAuth`（SigV4）か `ApplicationManaged`（自分のコードで認証する） |
+| Gateway との接続 | 専用の Runtime ターゲットがある（SSE に対応） | パススルーになる（SSE に対応しているかは不明） |
+| 課金 | 動いている CPU 時間とメモリ | リクエスト数、動いている CPU 時間、環境のメモリ |
+| 未確認 | — | `/tmp` の容量、子プロセスを起動できるか、東京リージョンで使えるか、CDK のリソース |
+
+暫定の判断: Claude Code CLI は、1ターンが15分を超えることがある。セッションの分離と Gateway の Runtime ターゲットも、計画の軸になる。そのため **AgentCore Runtime を第一候補**にする。Web Functions は、900秒の上限と、Gateway に SSE を通せるかを最小の試作で確かめ、比較表に残す。
+
+## 7. AWS MCP Server
+
+- 確認できたエンドポイントは `https://aws-mcp.us-east-1.api.aws/mcp` と us-west-2 だけ。**東京のエンドポイントは確認できていない**。まず us-east-1 を使う（下流の API の呼び出しは、リージョンを指定して東京のリソースにも向けられる見込み）。
+- つなぎ方は2つ。
+  - (1) OAuth 2.1。IAM の `signin:AuthorizeOAuth2Access` と `signin:CreateOAuth2Token` を使う。M2M は `aws signin create-oauth2-token-with-iam --grant-type client_credentials`。
+  - (2) SigV4（`mcp-proxy-for-aws`）。
+- AWS MCP Server は、独自の IAM アクションを持たない。下流のサービスの IAM で認可される。条件キーは2つある。
+  - `aws:ViaAWSMCPService`（bool）
+  - `aws:CalledViaAWSMCP`（例: `aws-mcp.amazonaws.com`）
+- 確認できたツールは `run_script`、`get_presigned_url`、`get_tasks`。
+- Gateway の背後に置けるかについての記述はない。区間②の方式 (a)（パススルーと `CALLER_IAM_CREDENTIALS`）で確かめる。OAuth 2.1 でつなげるので、Gateway の MCP ターゲットに OAuth の provider（M2M）を付ける方式も候補に加える。
+
+## 8. 実機で分かったこと（デプロイの試行から）
+
+- AgentCore Runtime は、コンテナを作らなくても **Node 22 の .zip（S3）で載せられる**（`codeConfiguration.runtime: NODE_22`）。エントリーポイントの拡張子は `.js` でなければならない（`.mjs` は 400 エラー）。ESM で書く場合は、`package.json` に `"type": "module"` を指定する。
+- Gateway の `protocolType: MCP` を指定すると、HTTP ターゲット（Runtime やパススルー）を作れない（「HTTP target configuration is not supported for gateways with MCP protocol type」）。`protocolType` に指定できる値は `MCP` だけなので、指定を外した Gateway で試す。
+- Cognito のアプリクライアントの `ALLOW_TOKEN_EXCHANGE_DELEGATION` は、CloudFormation の検査ツール（cfn-lint）では警告になるが、作成そのものは通った（JS SDK v3.1179 には `GetDerivedToken` と `ALLOW_TOKEN_EXCHANGE_*` がある。AWS CLI v2.38.1 にはまだない）。
+- CDK の L1（`aws-cdk-lib` 2.278 の `aws_bedrockagentcore`）を使うには、CDK CLI 2.1149 以上が要る（クラウドアセンブリのスキーマ 55）。
+
+## 9. 実機で確かめた結果（区間①、Identity、トークン交換、Web identity）
+
+確かめた日: 2026-11-29。リソースは `GekkoProbeStack`（ap-northeast-1）。
+
+### 区間①と Runtime の環境
+- 区間①（Gateway → Runtime ターゲット、`JWT_PASSTHROUGH`）は動いた。JWT、セッション ID、`X-Amzn-Bedrock-AgentCore-Runtime-Custom-*` が Runtime まで届く。JWT がないとき、または不正なときは 401 になる。
+- Runtime は、受け取った Cognito の JWT から **workload access token を自動で作り**、ヘッダー `WorkloadAccessToken`（と `x-amzn-bedrock-agentcore-runtime-workload-accesstoken`）でコンテナに渡す。
+- Runtime の実行環境: arm64、Node v22.23.2、2 vCPU、メモリ 8GB、ディスク 9.8GB（overlay）。ホストは `*.lambda-microvm.*`（Lambda MicroVMs の上で動いている）。HOME（`/home/agentcore-runtime-user`）と `/tmp` に書き込める。`/var/task` は読み取り専用。子プロセスを起動できる。→ Claude Code CLI を動かす条件はそろっている。
+
+### Cognito のトークン交換（RFC 8693）
+- 成功した。発行されたアクセストークンは、`sub` がユーザー、`act.sub` / `act.client_id` がエージェントの M2M クライアントになる（「このエージェントが、このユーザーに代わって」がトークンに入る）。
+- 前提の条件（文書に明記がなかったもの）:
+  1. ドメインがマネージドログイン（バージョン2）であること。
+  2. **アプリクライアントにマネージドログインのブランディングが割り当てられていること**。割り当てがないと、トークンエンドポイントが `token_exchange_requires_managed_login` で 400 を返す（SDK の `GetDerivedToken` は、割り当てがなくても通る）。
+- `scope` に、subject のトークンにないスコープを要求すると拒否される（「Requested scopes are not permitted for this subject token」）。
+- `subject_token_type` / `actor_token_type` は `access_token` と `id_token` だけを受け付ける。**`urn:ietf:params:oauth:token-type:jwt` は「Unsupported token type」で拒否される**。
+
+### AgentCore Identity の OBO（`GetResourceOauth2Token` + `ON_BEHALF_OF_TOKEN_EXCHANGE`）と Cognito
+- **今の時点では、そのままではつながらない**。診断用のトークンエンドポイント（`probes/token-spy`）で記録したところ、Identity は `subject_token_type=urn:ietf:params:oauth:token-type:jwt` を送っていた。Cognito はこの種類を拒否する。Identity の設定にはトークンの種類を指定する項目がない。
+- Identity は、Cognito の discovery 文書の `grant_types_supported` にトークン交換が載っていなくても、交換を試みる。
+
+### Web identity（`AssumeRoleWithWebIdentity`、Cognito を IAM の OIDC プロバイダーとして登録）
+- ユーザーの **ID トークン → 成功**（B2 が成立する）。
+- アクセストークン → 失敗（「Missing a required claim: aud」）。Cognito のアクセストークンには `aud` がない。
+- **OBO で交換したアクセストークン → `Resources`（または `Audiences`）にリソースサーバーの識別子を指定すると `aud` が入り、成功した**。`SubjectFromWebIdentityToken` はユーザーの `sub` になる。リソースサーバーの識別子は URI 形式でなければならない（「must contain a scheme」）。登録されていない値は「Invalid resource requested」になる。
+- IAM の OIDC の条件キーで `act`（エージェントの身元）を直接条件にすることはできない。エージェントごとに Audience（リソースサーバー）を分けて代わりにする案を検討する。
+- `SourceIdentity` とセッションタグ: まだ確かめていない（pre-token-generation で claim を入れる必要がある。トークン交換で発行されるトークンにも trigger が効くかは未確認）。
+
+## 10. Cognito ユーザー → AWS ロールセッションの結びつけ方の比較（B1〜B4、実機）
+
+確かめた日: 2026-11-29。経路はすべて「クライアント → Gateway（Cognito JWT）→ Runtime（`JWT_PASSTHROUGH`）→ 各方式 → STS」。なりすましの試験では、別のユーザー（other）の `sub` を付けようとした（B1 はアプリが値を指定する。B2〜B4 は、署名を変えずに claim だけを書き換えたトークンを使う）。
+
+| 方式 | 流れ | 通常 | なりすまし | `SourceIdentity` | エージェントの身元 | Identity の使い方 |
+|---|---|---|---|---|---|---|
+| B1 | 検証済み JWT の `sub` を使い、Runtime のロールが `AssumeRole` | 成功 | **通ってしまう**（アプリが任意の値を付けられる） | アプリが付ける | ロールの信頼関係（Runtime のロール）だけ | workload token のみ |
+| B2 | クライアントが ID トークンをカスタムヘッダーで渡す → `AssumeRoleWithWebIdentity` | 成功 | 拒否（`InvalidIdentityToken`） | pre-token-generation の claim から付く | 残らない | 使わない |
+| B3' | Runtime が Cognito の `GetDerivedToken`（RFC 8693、delegation）を呼び、`Resources` で aud を付ける → STS | 成功 | 拒否 | 付く（pre-token-generation の claim が交換後のトークンにも入る） | トークンの `act` に入る（STS の条件には使えない） | workload token と、エージェントのクライアントの secret の保管（API キーの provider） |
+| **B4** | **Identity の OBO（`GetResourceOauth2Token` + `ON_BEHALF_OF_TOKEN_EXCHANGE`）→ 自前の RFC 8693 サーバー → STS** | 成功 | 拒否 | 付く（交換サーバーが claim を入れる） | トークンの `act` とタグ `agent` に入る | **OBO を含め、本来の使い方で通る** |
+
+補足:
+- B4 の交換サーバー（`probes/rfc8693-sts`）は、Lambda の関数 URL と KMS（RSA_2048、RS256）で作った。依存パッケージはない。
+  - Identity が送る `subject_token_type=jwt` と、`access_token` の両方を受け付ける。
+  - subject は、Cognito の JWKS で署名・iss・exp・client_id を検証する。
+  - クライアントの認証は `client_secret_basic`。
+  - 発行するトークンの `aud` は、許可した値だけ。
+- B4 のトークンのタグを平らな形（`https://aws.amazon.com/tags/principal_tags/<Key>`）にしても、STS は受け付けた。CloudTrail に記録されるかは別途確かめる。
+- 応答の時間（Gateway 経由、Runtime の処理を含む）: B1 4.2秒、B2 2.9秒、B3' 4.2秒、B4 6.3秒。B4 は交換サーバーのコールドスタートを含む。
+- secret の扱い: 交換サーバーのクライアントの secret は Secrets Manager に置き、Identity に登録するときは `asm-exec` の `{{resolve:secretsmanager:...}}` で渡した（会話や記録に値を出さない）。
+
+暫定の評価: なりすましへの強さと、Identity と Gateway の本来の使い方に沿っているかで見ると、**B4 が最もよい**。B3' は自前のサーバーが要らない点で運用が軽いが、Identity の OBO は使えず、エージェントが Cognito の secret を扱う。B2 はいちばん単純だが、エージェントの身元が残らない。B1 は比較の基準としてだけ残す。
+
+## 11. setup-token の保管場所と料金
+
+- Identity の API キーの provider に登録した値は、**このアカウントの Secrets Manager に、Identity が自動で作ったシークレット**として保管される。名前は `bedrock-agentcore-identity!default/apikey/<provider 名>-<乱数>`、`OwningService` は `bedrock-agentcore-identity`。OAuth2 の provider のクライアントの secret も、同じく `.../oauth2/<名前>-<乱数>` に置かれる。
+- 料金（2026-11-29 に読んだ料金表による）:
+  - AgentCore Identity: Runtime か Gateway を通して使う場合は追加料金なし。直接 API で呼ぶ場合は、トークンか API キーの取り出し1,000回あたり $0.010。
+  - Secrets Manager: 1シークレットあたり月 $0.40、API の呼び出し1万回あたり $0.05。Identity が作ったシークレットを別扱いにするという記述は、料金表にも FAQ にもない。**課金されるものとして見積もる**（Cost Explorer で実際の請求を確かめる）。
+- 複数ユーザーに広げる場合の注意: API キーの provider はユーザーごとに分かれないので、ユーザーごとにキーを持つには provider をユーザーの数だけ作ることになる。そうすると、シークレットの数に比例して月額がかかる。
+- 出典: https://aws.amazon.com/bedrock/agentcore/pricing/ 、https://aws.amazon.com/secrets-manager/pricing/ 、https://aws.amazon.com/secrets-manager/faqs/
+
+## 12. CloudTrail の記録（B2〜B4）
+
+`AssumeRoleWithWebIdentity` のイベント（2026-11-29 に確認）:
+
+| 方式 | principal（IdP） | `sourceIdentity` | `principalTags` | 引き継ぐタグ |
+|---|---|---|---|---|
+| B2 | Cognito のユーザープール | ユーザーの `sub` | `user` | なし |
+| B3' | Cognito のユーザープール | ユーザーの `sub` | `user` | なし |
+| B4 | 自前の交換サーバー（関数 URL のホスト） | ユーザーの `sub` | `user`、`agent` | `user`、`agent` |
+
+- 平らな形のタグの claim（`https://aws.amazon.com/tags/principal_tags/<Key>`）は、Cognito の pre-token-generation で入れたもの（B2、B3'）も、自前のサーバーで入れたもの（B4）も、CloudTrail に `principalTags` として記録された。
+- B4 だけが、エージェントの身元をセッションタグ（`agent`）として残せる。これを ABAC の条件（`aws:PrincipalTag/agent`）に使える。
+
+## 13. 本物の Claude Agent SDK を Runtime で動かした結果
+
+- 経路: クライアント → Gateway（Cognito JWT、ターゲット `agent`、`JWT_PASSTHROUGH`）→ Runtime（`gekko_agent`、Node 22 の .zip）→ Identity から setup-token を取り出す → Agent SDK（TypeScript、0.3.332）→ Claude Code 2.1.332 → Anthropic。
+- 結果: 成功（モデル `claude-sonnet-5-5`、1ターン）。`apiKeySource` は `none`（サブスクリプションの OAuth は API キーに数えられない）。
+- 時間（初回）: 全体18.6秒、エージェントの中で14.9秒、モデルの処理1.6秒。起動（コールドスタートと Claude Code の立ち上げ）が大半を占める。
+- 容量: linux-arm64 の実行ファイルだけを同梱して、展開時 453MB（上限は展開 750MB、圧縮 250MB）。
+- エージェントのロールに許したのは、`claude-subscription` の provider からの取り出しだけ（`GetResourceApiKey` と、そのシークレットの `GetSecretValue`）。Claude Code の子プロセスには AWS の認証情報を渡していない（`env` で環境を丸ごと置き換える）。
+
+## 14. B5: Identity の OBO → 付け直しの中継 → Cognito（実機）
+
+- 構成: 中継（`probes/b5-relay`、Lambda の関数 URL、試作）が2つのことをする。
+  - discovery の文書は、Cognito のものを返す。issuer と JWKS は Cognito のままで、`token_endpoint` だけを中継に向ける。
+  - `/token` では、`subject_token_type` / `actor_token_type` が `jwt` のとき、トークンの `token_use` を見て `access_token` / `id_token` に付け直し、Cognito の `/oauth2/token` にそのまま渡す。
+- Identity の provider（`b5-obo`）の設定: Custom OAuth2。クライアントはエージェントの Cognito クライアント、`TOKEN_EXCHANGE`、`actorTokenContent: M2M`。
+- 結果: **成功**。
+  - 交換後のトークンは Cognito が発行したもので、`sub` がユーザー、`act` がエージェントのクライアント、`aud` がリソースサーバー。
+  - `AssumeRoleWithWebIdentity`（B3' と同じロール）で、`sourceIdentity` にユーザーの `sub` が付いた。
+  - claim を書き換えたトークンは拒否された。
+- 中継のログで分かった、Identity が送るもの:
+  1. actor 用の `client_credentials`（スコープなし）
+  2. トークン交換。`subject_token_type=jwt`（**中継が `access_token` に付け直した**）、`actor_token_type=access_token`（そのまま）、`resource`（`GetResourceOauth2Token` の `resources` の値）
+  - **Identity は、actor のトークンには `access_token` を付けるのに、subject のトークンにだけ `jwt` を付ける**。AWS への報告の材料になる。
+- Identity の `GetResourceOauth2Token` の `resources` は、トークン交換の `resource` 引数として送られる。Cognito の交換で `aud` を付けるには、これを使う。
+- 時間（Gateway 経由、Runtime の処理を含む）: 7.4秒（中継のコールドスタートを含む）。
+
+### B4 との比較
+| | B4 | B5 |
+|---|---|---|
+| トークンの発行と署名 | 自前（KMS の鍵を管理する） | Cognito |
+| 自前で運用するもの | 発行サーバー、署名鍵、JWKS | 付け直しの中継だけ（鍵も状態も持たない） |
+| 中継が破られたときの影響 | どのユーザーにもなりすませる | Cognito の検証（クライアントの secret、subject の署名）を飛ばせない。ただし、通るリクエストの中身を見られる |
+| エージェントの身元 | `act` とタグ `agent` | `act`（タグにするには pre-token-generation で `agent` を足す。未検証） |
+| AWS 側が直ったとき | 交換サーバーをやめて Cognito に移る | 中継を外して discovery を Cognito に向け直すだけ |
+
+### B5 の中継の前段の絞り込み（実機）
+中継に、Cognito に届く前に弾く確認を入れた。署名を Cognito の JWKS で検証し、そのうえで `iss`、期限、`token_use` を確かめる。加えて、パスと `grant_type` の制限、Basic 認証のクライアント ID の許可リスト、予約同時実行数 5 を設けた。
+
+| リクエスト | 結果 | Cognito に届いたか |
+|---|---|---|
+| Identity からの正常な交換（Gateway → Runtime → Identity → 中継） | 200、STS まで成功 | 届いた |
+| 許可していないパス（GET /other） | 404 | 届かない |
+| `grant_type=password` | 400 `unsupported_grant_type` | 届かない |
+| 許可していないクライアント ID | 401 `invalid_client` | 届かない |
+| `sub` を書き換えた subject（署名はそのまま） | 400 `invalid_grant`（bad signature） | 届かない |
+| JWT でない文字列 | 400 `invalid_grant` | 届かない |
+| 正しい subject で、secret だけ違う | 400 `invalid_client_secret`（Cognito が判定） | 届いた（secret の照合は Cognito に任せる） |
+
+- Identity の Custom OAuth2 provider のクライアントの認証方式は、`CLIENT_SECRET_BASIC` / `CLIENT_SECRET_POST` / `PRIVATE_KEY_JWT` / `AWS_IAM_ID_TOKEN_JWT` の4つで、SigV4 はない。そのため、関数 URL の IAM 認証（`AWS_IAM`）では Identity から呼べない。
+- `AWS_IAM_ID_TOKEN_JWT`（STS が発行する JWT でクライアントを認証する）を使えば、中継が STS の JWKS でそれを検証し、共有の secret なしで「このアカウントからの呼び出しだけ」に絞れる見込みがある。ただし、アカウント全体に効く `iam:EnableOutboundWebIdentityFederation` が必要（未検証）。
+
+### B5 の中継で送り元（AgentCore Identity）を識別する（実機）
+- Identity の provider（`b5-obo`）のクライアントの認証を **`AWS_IAM_ID_TOKEN_JWT`** にすると、Identity は STS が署名した JWT を `client_assertion`（`client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`、RFC 7523）として送る。Cognito の secret は送らない（provider にも登録しない）。
+- 前提: アカウントで outbound web identity federation が有効であること（このアカウントは有効だった。issuer は `https://<id>.tokens.sts.global.api.aws`、署名は RS256 か ES384）。
+- 実際に届いた `client_assertion` の claim:
+  - `sub`: **Runtime の実行ロールの ARN**（`GetResourceOauth2Token` を呼んだ workload のロール）
+  - `aud`: 中継のトークンエンドポイント（`https://<関数 URL>/token`）
+  - `https://sts.amazonaws.com/`: `invoked_by=bedrock-agentcore.amazonaws.com`、`aws_account`、`org_id`、`ou_path`、`source_region`、`principal_id`、`original_session_exp`
+- 中継が確かめること:
+  - STS の JWKS で署名を検証する。
+  - `iss` がこのアカウントの issuer であること。
+  - `aud` が中継のトークンエンドポイントであること。
+  - 期限が切れていないこと。
+  - `sub` が許可したロール（CDK でプローブの Runtime のロールを直接参照）であること。
+  - `invoked_by` が `bedrock-agentcore.amazonaws.com` であること。
+  - `aws_account` がこのアカウントであること。
+  - 通ったものだけ、中継自身が Cognito の secret（`cognito-idp:DescribeUserPoolClient` で読み、メモリにだけ置く）で認証し直して、Cognito に渡す。
+- 結果:
+
+| 試験 | 結果 |
+|---|---|
+| Identity からの正常な交換（Runtime のロール、AgentCore 経由） | 成功（STS まで） |
+| 本物の STS の JWT だが、別のプリンシパル（SSO のロール）で `invoked_by` なし | 401「caller principal not allowed」 |
+| `sub` と `invoked_by` を書き換えた JWT | 401「bad signature」 |
+
+- コールドスタートの注意: 最初の構成（メモリ 128MB、secret を初回のリクエストで読む）では、`client_credentials` の応答に 4.6秒かかり、Identity が「HTTP request failed against Token endpoint」で失敗した（Identity の待ち時間の上限は数秒と見られる）。メモリを 512MB にし、起動時に secret と JWKS を先に読み込むようにすると、冷えた状態でも全体で 2.3秒で成功した。
+- これで中継は、「このアカウントの、このロールの Runtime のために、AgentCore Identity が呼んだリクエスト」だけを受け付ける。共有の secret はどこにも置かずに済む（Identity の保管庫からも、エージェントからも消えた）。
+
+## 15. 採用した方式と片付け（2026-11-29）
+
+- 採用: **B5**（Identity の OBO → 送り元を識別する中継 → Cognito のトークン交換 → `AssumeRoleWithWebIdentity`）。ロールは `gekko-binding-b5` に改名した。
+- 削除したもの:
+  - IAM のロール `gekko-binding-b1`〜`b4`
+  - B4 の交換サーバー（Lambda、関数 URL、ロググループ、実行ロール）
+  - B4 の IAM の OIDC プロバイダー
+  - B4 のシークレット（`StsClientSecret`）
+  - B4 の KMS の鍵（CloudFormation が削除を予約した。待機期間 7日）
+  - Identity の provider `b4-obo` と `cognito-agent-client-secret`（それぞれのシークレットも消えた）
+  - B3' と B4 にしか使わないスクリプト（`setup-binding-providers.mjs`）
+- 残したソース（再現用）: `probes/rfc8693-sts`（B4）、`probes/token-spy`（診断）、`probes/runtime-probe/bind.js` の b1〜b4、`scripts/try-cognito-exchange.mjs`、`scripts/create-obo-provider.mjs`（Identity の OBO と Cognito を直接つなぐと失敗することの再現）。
+- 削除後に B5 を再試験し、成功した。Identity が持つシークレットは `claude-subscription` の1つだけになった（B5 の provider は `AWS_IAM_ID_TOKEN_JWT` なので secret を持たない）。
+
+## 16. 固定費（2026-11-29 時点、使っていない間）
+
+| リソース | 月の固定費 | 備考 |
+|---|---|---|
+| Secrets Manager（Identity の `claude-subscription`） | $0.40 | Identity が持つシークレットはこれだけ |
+| S3 の CDK の成果物（エージェントの .zip、190MB） | $0.01 未満 | 古い版は手で消した（CDK の成果物のバケットはほかのプロジェクトと共有なので、`cdk gc` は使わない） |
+| KMS の鍵（B4、削除の待機中） | 7日分のみ | CloudFormation が削除を予約した |
+| CloudWatch Logs | ほぼ $0 | Runtime のロググループはサービスが作り、保存期間が無期限になる。手で 7日に設定した（CDK の管理外） |
+| Cognito（Essentials、2人） | $0 | 無料枠の範囲 |
+| Gateway、Runtime、Lambda | $0 | 使った分だけ。Runtime はセッションの間メモリに課金されるので、待機時間を 900秒から 300秒に短くする |
+
+固定費を抑える工夫:
+- コンテナではなく .zip で載せる（ECR とイメージのビルド環境が要らない）。
+- 常時動く資源（NAT、ALB、VPC Lattice、プロビジョンド同時実行）を置かない。
+- 共有の secret をなくす（B5 の STS の JWT）。
+- 用が済んだリソースはすぐに消す。

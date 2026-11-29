@@ -1,0 +1,10 @@
+{
+  "name": "scripts",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@aws-sdk/client-bedrock-agentcore-control": "^3.1179.0",
+    "@aws-sdk/client-cognito-identity-provider": "^3.1179.0",
+    "@aws-sdk/client-sts": "^3.1179.0"
+  }
+}

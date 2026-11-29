@@ -1,0 +1,19 @@
+{
+  "name": "infra",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "synth": "cdk synth",
+    "deploy:probe": "cdk deploy GekkoProbeStack --require-approval never"
+  },
+  "dependencies": {
+    "aws-cdk-lib": "2.278.0",
+    "constructs": "^10.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "aws-cdk": "^2.1149.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}
