@@ -4,18 +4,16 @@
 // そこで、このプロセスの中で 127.0.0.1 に中継を立て、受け取った MCP のリクエストに署名して転送する。
 // 認証情報はこのプロセスのメモリにだけある。URL のパスに推測できない値を入れ、同じ環境の他のプロセスから使われにくくする。
 //
-// 転送先（MCP_MODE）:
-//   direct         … AWS MCP Server を直接（service = aws-mcp）
-//   gateway-caller … Gateway（AWS_IAM）→ パススルー（CALLER_IAM_CREDENTIALS）→ AWS MCP Server
-//   gateway-role   … Gateway（AWS_IAM）→ パススルー（GATEWAY_IAM_ROLE）→ AWS MCP Server
+// 転送先は AWS MCP Server（service = aws-mcp）。Gateway を通す方式（CALLER_IAM_CREDENTIALS、GATEWAY_IAM_ROLE）は
+// 試したが、前者は AWS の API の呼び出しが 401 になり、後者は身元が Gateway のロールになるので外した（ノートの17節）。
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { SignatureV4 } from '@smithy/signature-v4';
 import type { AwsCredentials } from './aws-session.js';
 
-export type McpMode = 'direct' | 'gateway-caller' | 'gateway-role';
-export const MCP_MODES: McpMode[] = ['direct', 'gateway-caller', 'gateway-role'];
+export type McpMode = 'direct';
+export const MCP_MODES: McpMode[] = ['direct'];
 
 class Sha256 {
   private h: crypto.Hash | crypto.Hmac;
@@ -31,12 +29,8 @@ function toBuffer(d: string | ArrayBuffer | ArrayBufferView): Buffer {
   return Buffer.from(d);
 }
 
-function upstreamOf(mode: McpMode): { url: URL; service: string; region: string } {
-  if (mode === 'direct') return { url: new URL(process.env.AWS_MCP_ENDPOINT ?? 'https://aws-mcp.us-east-1.api.aws/mcp'), service: 'aws-mcp', region: 'us-east-1' };
-  const gw = process.env.MCP_GATEWAY_URL;
-  if (!gw) throw new Error('MCP_GATEWAY_URL is not set');
-  const target = mode === 'gateway-caller' ? 'aws-mcp-caller' : 'aws-mcp-role';
-  return { url: new URL(`${gw.replace(/\/$/, '')}/${target}/mcp`), service: 'bedrock-agentcore', region: process.env.AWS_REGION ?? 'ap-northeast-1' };
+function upstreamOf(_mode: McpMode): { url: URL; service: string; region: string } {
+  return { url: new URL(process.env.AWS_MCP_ENDPOINT ?? 'https://aws-mcp.us-east-1.api.aws/mcp'), service: 'aws-mcp', region: 'us-east-1' };
 }
 
 const FORWARD_REQUEST = ['content-type', 'accept', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'];

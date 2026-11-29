@@ -1,0 +1,9 @@
+scenario,round,via,totalMs,firstEventMs,firstTextMs,maxGapMs,events,tools,finished,error
+"short",1,"gateway",43614,6328,42177,33824,24,0,true,""
+"short",1,"runtime",30717,4481,29378,23293,21,0,true,""
+"short",1,"gateway-agui",38808,5822,37398,29722,21,0,true,""
+"short",1,"runtime-agui",18529,2092,17367,13560,21,0,true,""
+"short",2,"runtime-agui",38682,4420,37401,30925,25,0,true,""
+"short",2,"gateway-agui",7950,2340,6380,3402,29,0,true,""
+"short",2,"runtime",26946,3694,25849,20668,20,0,true,""
+"short",2,"gateway",11134,2573,9896,6097,22,0,true,""

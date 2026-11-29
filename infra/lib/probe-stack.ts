@@ -125,12 +125,12 @@ export class ProbeStack extends cdk.Stack {
       actions: ['sts:TagSession', 'sts:SetSourceIdentity'],
     }));
     // 読み取り（メタデータだけ。オブジェクトや secret の中身は含まない）を許可し、
-    // AWS MCP Server を経由しない呼び出しは、MCP 用の Gateway の呼び出しを除いてすべて拒否する。
+    // AWS MCP Server を経由しない呼び出しは、すべて拒否する。
     b5Role.addManagedPolicy(iam.ManagedPolicy.fromAwsManagedPolicyName('job-function/ViewOnlyAccess'));
     b5Role.addToPolicy(new iam.PolicyStatement({
       sid: 'DenyUnlessViaAwsMcp',
       effect: iam.Effect.DENY,
-      notActions: ['bedrock-agentcore:InvokeGateway'],
+      actions: ['*'],
       resources: ['*'],
       conditions: { BoolIfExists: { 'aws:ViaAWSMCPService': 'false' } },
     }));
@@ -226,42 +226,10 @@ export class ProbeStack extends cdk.Stack {
     }));
     agentRole.addToPolicy(new iam.PolicyStatement({ actions: ['sts:GetWebIdentityToken'], resources: ['*'] }));
 
-    // ---------- 区間②: AWS MCP Server 用の Gateway（受け付けは AWS_IAM） ----------
-    // エージェントは、ユーザーのロールセッション（B5）で SigV4 署名して呼ぶ。転送先の認証の違いを比べるため、ターゲットを2つ置く。
-    //   aws-mcp-caller: CALLER_IAM_CREDENTIALS（呼び出し元の身元で署名する）
-    //   aws-mcp-role  : GATEWAY_IAM_ROLE（Gateway のロールで署名する。身元は Gateway のロールになる）
-    const mcpGatewayRole = new iam.Role(this, 'McpGatewayRole', {
-      assumedBy: new iam.ServicePrincipal('bedrock-agentcore.amazonaws.com', {
-        conditions: {
-          StringEquals: { 'aws:SourceAccount': this.account },
-          ArnLike: { 'aws:SourceArn': `arn:aws:bedrock-agentcore:${this.region}:${this.account}:*` },
-        },
-      }),
-    });
-    mcpGatewayRole.addManagedPolicy(iam.ManagedPolicy.fromAwsManagedPolicyName('job-function/ViewOnlyAccess'));
-    const mcpGateway = new agentcore.CfnGateway(this, 'McpGateway', {
-      name: 'gekko-mcp',
-      roleArn: mcpGatewayRole.roleArn,
-      authorizerType: 'AWS_IAM',
-      exceptionLevel: 'DEBUG',
-    });
-    const awsMcpPassthrough = { http: { passthrough: { endpoint: 'https://aws-mcp.us-east-1.api.aws', protocolType: 'MCP' } } };
-    const awsMcpSigning = { iamCredentialProvider: { service: 'aws-mcp', region: 'us-east-1' } };
-    for (const [id, name, type] of [['McpCallerTarget', 'aws-mcp-caller', 'CALLER_IAM_CREDENTIALS'], ['McpRoleTarget', 'aws-mcp-role', 'GATEWAY_IAM_ROLE']]) {
-      new agentcore.CfnGatewayTarget(this, id, {
-        gatewayIdentifier: mcpGateway.attrGatewayIdentifier,
-        name,
-        targetConfiguration: awsMcpPassthrough,
-        credentialProviderConfigurations: [{ credentialProviderType: type, credentialProvider: awsMcpSigning }],
-      }).node.addDependency(mcpGatewayRole);
-    }
-    b5Role.addToPolicy(new iam.PolicyStatement({ actions: ['bedrock-agentcore:InvokeGateway'], resources: [mcpGateway.attrGatewayArn] }));
-    new cdk.CfnOutput(this, 'McpGatewayUrl', { value: mcpGateway.attrGatewayUrl });
+    // 区間②（AWS MCP Server）は Gateway を通さずに直接呼ぶ。Gateway を通す方式は試して削除した（ノートの17節）。
 
-    const agentRuntime = new agentcore.CfnRuntime(this, 'AgentRuntime', {
-      agentRuntimeName: 'gekko_agent',
+    const agentRuntimeProps = {
       roleArn: agentRole.roleArn,
-      protocolConfiguration: 'HTTP',
       networkConfiguration: { networkMode: 'PUBLIC' },
       agentRuntimeArtifact: {
         codeConfiguration: {
@@ -280,23 +248,24 @@ export class ProbeStack extends cdk.Stack {
         B5_PROVIDER: 'b5-obo',
         B5_AUDIENCE: awsRoleAudience,
         B5_ROLE_ARN: b5Role.roleArn,
-        MCP_GATEWAY_URL: mcpGateway.attrGatewayUrl,
         MCP_MODE: 'direct',
       },
       lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
-    });
+    };
+    // AGUI プロトコルの Runtime（文書はコンテナを前提とするが、.zip でも作れた）。HTTP プロトコルとの比較はノートの19節。
+    const agentRuntime = new agentcore.CfnRuntime(this, 'AguiRuntime', { ...agentRuntimeProps, agentRuntimeName: 'gekko_agent_agui', protocolConfiguration: 'AGUI' });
     agentRuntime.node.addDependency(agentRole);
 
     gatewayRole.addToPolicy(new iam.PolicyStatement({
       actions: ['bedrock-agentcore:InvokeAgentRuntime'],
       resources: [agentRuntime.attrAgentRuntimeArn, `${agentRuntime.attrAgentRuntimeArn}/*`],
     }));
-    // 統制: Cognito のユーザー（sub）ごとのレート制限（確かめるために小さい値にしている）
+    // 統制: Cognito のユーザー（sub）ごとのレート制限（1分3回で効くことを確かめたあと、比較の邪魔にならない値にした）
     new agentcore.CfnGatewayRateLimit(this, 'GatewayPerUserLimit', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,
       description: 'per Cognito user',
       dimensionKeys: ['$.context.jwt.sub'],
-      entries: [{ dimensions: { '$.context.jwt.sub': '*' }, requests: [{ rate: 3, period: 'minute' }] }],
+      entries: [{ dimensions: { '$.context.jwt.sub': '*' }, requests: [{ rate: 30, period: 'minute' }] }],
     });
     // 可観測性: Gateway のログを CloudWatch Logs へ（リクエストとレスポンスの本文も残るので、保存期間は1日）
     const gatewayLogs = new logs.LogGroup(this, 'GatewayLogs', {
@@ -376,6 +345,8 @@ export class ProbeStack extends cdk.Stack {
         SESSION_TABLE: sessions.tableName,
         CONFIG_PARAMETER: webConfigName,
         AGENT_PATH: 'gateway',
+        // BFF はエージェントの URL をメモリに持つ。接続先を変えたら、この値を上げて新しい版にする。
+        AGENT_URLS_REVISION: '2',
       },
       logGroup: new logs.LogGroup(this, 'WebLogs', { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY }),
     });

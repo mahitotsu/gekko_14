@@ -1,0 +1,16 @@
+{"scenario":"tool","round":1,"via":"gateway","totalMs":33033,"firstEventMs":3440,"firstTextMs":32380,"maxGapMs":16144,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":1,"via":"runtime","totalMs":18297,"firstEventMs":2548,"firstTextMs":17734,"maxGapMs":8605,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":1,"via":"gateway-agui","totalMs":18120,"firstEventMs":2162,"firstTextMs":17572,"maxGapMs":9211,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":1,"via":"runtime-agui","totalMs":17713,"firstEventMs":2066,"firstTextMs":17159,"maxGapMs":8481,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":2,"via":"runtime-agui","totalMs":19877,"firstEventMs":2106,"firstTextMs":19337,"maxGapMs":11265,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":2,"via":"gateway-agui","totalMs":27540,"firstEventMs":2505,"firstTextMs":26926,"maxGapMs":13639,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":2,"via":"runtime","totalMs":36833,"firstEventMs":3311,"firstTextMs":36297,"maxGapMs":19357,"events":26,"tools":1,"finished":true,"error":""}
+{"scenario":"tool","round":2,"via":"gateway","totalMs":32481,"firstEventMs":3356,"firstTextMs":31843,"maxGapMs":16641,"events":26,"tools":1,"finished":true,"error":""}
+
+経路ごとの中央値（ms）
+{"scenario":"tool","via":"gateway","n":2,"ok":2,"firstEventMs":3440,"firstTextMs":32380,"totalMs":33033,"maxGapMs":16641}
+{"scenario":"tool","via":"runtime","n":2,"ok":2,"firstEventMs":3311,"firstTextMs":36297,"totalMs":36833,"maxGapMs":19357}
+{"scenario":"tool","via":"gateway-agui","n":2,"ok":2,"firstEventMs":2505,"firstTextMs":26926,"totalMs":27540,"maxGapMs":13639}
+{"scenario":"tool","via":"runtime-agui","n":2,"ok":2,"firstEventMs":2106,"firstTextMs":19337,"totalMs":19877,"maxGapMs":11265}
+
+/home/akring/gekko_14/bench/results/agui-2026-11-29T12-01-50-316Z.csv

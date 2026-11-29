@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { HttpAgent } from '@ag-ui/client';
 import { outputs, readLocal, arg } from '../scripts/lib.mjs';
 
+// via: gateway（Gateway のターゲット agent 経由）/ runtime（Runtime を直接）。Runtime は AGUI プロトコル。
 export function agentUrl(via, o = outputs()) {
   return via === 'gateway'
     ? `https://${o.GatewayId}.gateway.bedrock-agentcore.ap-northeast-1.amazonaws.com/agent/invocations`

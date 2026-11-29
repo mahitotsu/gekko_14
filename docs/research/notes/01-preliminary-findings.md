@@ -359,7 +359,7 @@
   - 文書にも、制限を超えると決まったあとも結果が行き渡るまで時間がかかる、立ち上がりは多めに通す、1秒1回より低い制限はおおよそ、と書かれている。
   - 回数の上限を厳密に守らせるのは、台帳（段階2）で行う。
 - 別のユーザー（other）は、me が止められているあいだも通った。
-- Runtime が返した 400 を、Gateway は 424（「Received error (400) from runtime」）に変えて返した。AG-UI のクライアントのエラーの扱いで、気をつける点になる。
+- エージェントが返した 400 は、424（「Received error (400) from runtime」）になって返った。Runtime を直接呼んでも 424 になったので、変えているのは Gateway ではなく Runtime（HTTP プロトコル）。AG-UI のクライアントのエラーの扱いで、気をつける点になる（19節）。
 
 ### 可観測性: Gateway のログ（`APPLICATION_LOGS` を CloudWatch Logs へ）
 - Runtime ターゲット（HTTP）では、1件のリクエストにつき3行が残る（開始、ターゲットの実行、完了）。項目は、リクエスト ID、トレース ID、ターゲット ID。
@@ -385,3 +385,55 @@
 - 足りないところ:
   - Gateway のログにユーザーが残らない。トレースで補える（`jwt.sub` とレート制限の判定が残る）。
   - レート制限がおおよそである。台帳（段階2）で補う。
+
+## 19. Runtime のプロトコル: HTTP と AGUI の比較（実機、2026-11-29）
+
+### 作れるか
+- 文書（runtime-agui-protocol-contract）は「AGUI のエージェントは ARM64 のコンテナで載せる」としている。しかし、**.zip（Node 22 のコードのデプロイ）のまま `serverProtocol: AGUI` で作れた**（READY になった）。
+- 同じコードと設定で、プロトコルだけを変えた Runtime `gekko_agent_agui` を作った。Gateway の Runtime ターゲット（`agent-agui`、`JWT_PASSTHROUGH`）にも登録できた。
+- エージェントの中身は同じでよい。`POST /invocations` で SSE を返し、`GET /ping` に答える。
+
+### 異常系の返り方（`bench/protocol-probe.mjs`）
+
+| 経路 | 正しくない入力（エージェントが 400） | JWT なし | JWT が不正 |
+|---|---|---|---|
+| HTTP、Gateway 経由 | 424、JSON | 401、JSON（Gateway） | 401、JSON（Gateway） |
+| HTTP、直接 | 424、JSON | 401、JSON-RPC 風の JSON | 403、JSON |
+| AGUI、Gateway 経由 | **200、SSE の `RUN_ERROR`**（`code: AGENT_ERROR`） | 401、JSON（Gateway） | 401、JSON（Gateway） |
+| AGUI、直接 | **200、SSE の `RUN_ERROR`**（`AGENT_ERROR`） | **401、SSE の `RUN_ERROR`**（`UNAUTHORIZED`） | **403、SSE の `RUN_ERROR`**（`ACCESS_DENIED`） |
+
+- AGUI プロトコルでは、Runtime がエラーを AG-UI のイベント（`RUN_ERROR`）に変えて返す。AG-UI のクライアントは、エラーをいつもと同じ形で受け取れる。
+- Gateway の受け付けで弾いたもの（JWT なし、JWT が不正）は、どちらのプロトコルでも Gateway の JSON になる。BFF では、この場合を別に扱う必要がある。
+
+### 速さと機能（各2回の中央値、ミリ秒）
+
+| シナリオ | HTTP・Gateway | HTTP・直接 | AGUI・Gateway | AGUI・直接 |
+|---|---|---|---|---|
+| 短い応答（全体） | 43,614 | 30,717 | 38,808 | 38,682 |
+| ツール1回（全体） | 33,033 | 36,833 | 27,540 | 19,877 |
+
+- 8通りすべてが最後まで成功した。
+- この回は、全体に Claude の応答が遅かった（18節の短い応答は 13〜17秒）。回数も少ないので、プロトコルや経路による差は、ばらつきに埋もれて読み取れない。
+  - Gateway 自身の処理時間は、トレースで 6〜17ミリ秒（18節）。
+- AGUI でも、Gateway を通した会話の続き（2回目の発言）が動いた。
+- CSV: `bench/results/agui-2026-11-29T11-58-26-257Z.csv`（短い応答）、`agui-2026-11-29T12-01-50-316Z.csv`（ツール1回）
+
+### 結論
+- **AGUI プロトコルを使う**。理由は3つ。
+  - AWS が想定している形である。
+  - エラーが AG-UI のイベントで返る。
+  - .zip のままでよい（コンテナと ECR が要らない）。
+- HTTP プロトコルとの違いは、エラーの返し方だけだった。速さとストリーミングに違いは見られなかった。
+
+### 片付け（2026-11-29）
+- エージェントを AGUI の Runtime（`gekko_agent_agui`）1つにした。Gateway のターゲット `agent` と、Web アプリの接続先（SSM の `/gekko/web/agent-urls`）を AGUI の Runtime に向けた。
+- 削除したもの:
+  - HTTP プロトコルの Runtime（`gekko_agent`）
+  - Gateway のターゲット `agent-agui`
+  - MCP 用の Gateway（`gekko-mcp`）、そのターゲット2つ、そのロール
+  - 試作の Runtime（`gekko_agui_zip_try`、CLI で作成）
+  - 削除した Runtime のロググループ2つ
+- エージェントの MCP の中継は、直接の経路だけにした。`gekko-binding-b5` の Deny は、Gateway の除外をやめて、AWS MCP Server を経由しないすべての呼び出しを拒否する形にした。
+- AGUI の Runtime のロググループの保存期間を7日にした（サービスが作るので CDK の管理外）。
+- 古い JSON の呼び方のスクリプト（`scripts/invoke-agent.mjs`）を削除した。
+- 片付けたあとに、Gateway 経由と直接の両方で、AWS MCP のツールを使う実行と異常系を確かめ直した。

@@ -1,5 +1,5 @@
 // 区間①の比較: BFF → エージェントの呼び方（AG-UI の SSE）で、Gateway 経由（A）と Runtime を直接（B）を交互に呼ぶ。
-//   node agui-bench.mjs [--rounds 3] [--scenario short|tool|long|all] [--user me]
+//   node agui-bench.mjs [--rounds 3] [--scenario short|tool|long|all] [--user me] [--vias gateway,runtime]
 // 結果: bench/results/agui-<日時>.csv（1行が1回の実行）と、経路ごとの中央値
 //
 // シナリオ:
@@ -21,12 +21,13 @@ const rounds = Number(arg('rounds', '3'));
 const which = arg('scenario', 'all');
 const user = arg('user', 'me');
 const names = which === 'all' ? Object.keys(SCENARIOS) : [which];
+const vias = arg('vias', 'gateway,runtime').split(',');
 
 const rows = [];
 for (const scenario of names) {
   for (let i = 0; i < rounds; i++) {
     // 順番の影響（温まり具合）を打ち消すため、回ごとに A と B の順を入れ替える
-    const order = i % 2 === 0 ? ['gateway', 'runtime'] : ['runtime', 'gateway'];
+    const order = i % 2 === 0 ? vias : [...vias].reverse();
     for (const via of order) {
       const r = await runOnce({ via, prompt: SCENARIOS[scenario], user });
       const row = {
@@ -48,7 +49,7 @@ fs.writeFileSync(file, [cols.join(','), ...rows.map((r) => cols.map((c) => JSON.
 const median = (xs) => { const s = xs.filter((x) => typeof x === 'number').sort((a, b) => a - b); return s.length ? s[Math.floor(s.length / 2)] : null; };
 console.log('\n経路ごとの中央値（ms）');
 for (const scenario of names) {
-  for (const via of ['gateway', 'runtime']) {
+  for (const via of vias) {
     const rs = rows.filter((r) => r.scenario === scenario && r.via === via);
     console.log(JSON.stringify({ scenario, via, n: rs.length, ok: rs.filter((r) => r.finished && !r.error).length,
       firstEventMs: median(rs.map((r) => r.firstEventMs)), firstTextMs: median(rs.map((r) => r.firstTextMs)),
