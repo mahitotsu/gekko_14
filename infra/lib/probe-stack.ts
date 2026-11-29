@@ -7,6 +7,8 @@ import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as agentcore from 'aws-cdk-lib/aws-bedrockagentcore';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as ssm from 'aws-cdk-lib/aws-ssm';
 
 /**
  * 段階1の手順 1-0 で、文書だけでは分からない点を実機で確かめるための最小構成。
@@ -289,6 +291,33 @@ export class ProbeStack extends cdk.Stack {
       actions: ['bedrock-agentcore:InvokeAgentRuntime'],
       resources: [agentRuntime.attrAgentRuntimeArn, `${agentRuntime.attrAgentRuntimeArn}/*`],
     }));
+    // 統制: Cognito のユーザー（sub）ごとのレート制限（確かめるために小さい値にしている）
+    new agentcore.CfnGatewayRateLimit(this, 'GatewayPerUserLimit', {
+      gatewayIdentifier: gateway.attrGatewayIdentifier,
+      description: 'per Cognito user',
+      dimensionKeys: ['$.context.jwt.sub'],
+      entries: [{ dimensions: { '$.context.jwt.sub': '*' }, requests: [{ rate: 3, period: 'minute' }] }],
+    });
+    // 可観測性: Gateway のログを CloudWatch Logs へ（リクエストとレスポンスの本文も残るので、保存期間は1日）
+    const gatewayLogs = new logs.LogGroup(this, 'GatewayLogs', {
+      logGroupName: `/aws/vendedlogs/bedrock-agentcore/gateway/APPLICATION_LOGS/gekko-probe`,
+      retention: logs.RetentionDays.ONE_DAY,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    const gatewayLogSource = new logs.CfnDeliverySource(this, 'GatewayLogSource', {
+      name: 'gekko-probe-gateway-logs',
+      logType: 'APPLICATION_LOGS',
+      resourceArn: gateway.attrGatewayArn,
+    });
+    const gatewayLogDestination = new logs.CfnDeliveryDestination(this, 'GatewayLogDestination', {
+      name: 'gekko-probe-gateway-logs',
+      destinationResourceArn: gatewayLogs.logGroupArn,
+    });
+    new logs.CfnDelivery(this, 'GatewayLogDelivery', {
+      deliverySourceName: gatewayLogSource.name,
+      deliveryDestinationArn: gatewayLogDestination.attrArn,
+    }).addDependency(gatewayLogSource);
+
     const agentTarget = new agentcore.CfnGatewayTarget(this, 'AgentTarget', {
       gatewayIdentifier: gateway.attrGatewayIdentifier,
       name: 'agent',
@@ -297,6 +326,74 @@ export class ProbeStack extends cdk.Stack {
     });
     agentTarget.node.addDependency(gatewayRole);
     new cdk.CfnOutput(this, 'AgentRuntimeArn', { value: agentRuntime.attrAgentRuntimeArn });
+
+    // ---------- Web アプリ（BFF、Lambda Web Functions） ----------
+    // ブラウザ → BFF（Cognito のマネージドログイン、セッションは DynamoDB）→ エージェント（Gateway 経由か、Runtime を直接）
+    const sessions = new dynamodb.TableV2(this, 'WebSessions', {
+      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
+      billing: dynamodb.Billing.onDemand(),
+      timeToLiveAttribute: 'ttl',
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+    // エージェントの URL（BFF は名前で読む。BFF → Gateway → Cognito のクライアント → BFF の参照の輪を避ける）
+    const webConfigName = '/gekko/web/agent-urls';
+    new ssm.StringParameter(this, 'WebAgentUrls', {
+      parameterName: webConfigName,
+      stringValue: cdk.Fn.join('', [
+        '{"gateway":"https://', gateway.attrGatewayIdentifier, '.gateway.bedrock-agentcore.', this.region, '.amazonaws.com/agent/invocations",',
+        '"runtime":"https://bedrock-agentcore.', this.region, '.amazonaws.com/runtimes/', cdk.Fn.join('%3A', cdk.Fn.split(':', cdk.Fn.join('%2F', cdk.Fn.split('/', agentRuntime.attrAgentRuntimeArn)))), '/invocations?qualifier=DEFAULT"}',
+      ]),
+    });
+    const webClientName = 'web-bff';
+    const webRole = new iam.Role(this, 'WebRole', { assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com') });
+    sessions.grant(webRole, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:UpdateItem');
+    webRole.addToPolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUserPoolClients', 'cognito-idp:DescribeUserPoolClient'], resources: [userPool.userPoolArn] }));
+    webRole.addToPolicy(new iam.PolicyStatement({ actions: ['ssm:GetParameter'], resources: [`arn:aws:ssm:${this.region}:${this.account}:parameter${webConfigName}`] }));
+    const web = new lambda.WebFunction(this, 'Web', {
+      code: lambda.WebFunctionCode.fromAssetToManagedBucket(path.join(__dirname, '../../packages/web/.build')),
+      runtime: lambda.WebFunctionRuntime.NODEJS_24_X,
+      role: webRole,
+      defaultEndpointAuth: lambda.WebFunctionAuthType.APPLICATION_MANAGED,
+      timeout: cdk.Duration.seconds(900),
+      environment: {
+        COGNITO_DOMAIN: domain.baseUrl(),
+        USER_POOL_ID: userPool.userPoolId,
+        WEB_CLIENT_NAME: webClientName,
+        SESSION_TABLE: sessions.tableName,
+        CONFIG_PARAMETER: webConfigName,
+        AGENT_PATH: 'gateway',
+      },
+      logGroup: new logs.LogGroup(this, 'WebLogs', { retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY }),
+    });
+    const webOrigin = `https://${web.endpoint.domainName}`;
+
+    // BFF 用の機密クライアント（認可コード + PKCE）
+    const webClient = userPool.addClient('WebClient', {
+      userPoolClientName: webClientName,
+      generateSecret: true,
+      authFlows: {},
+      oAuth: {
+        flows: { authorizationCodeGrant: true },
+        scopes: [cognito.OAuthScope.OPENID, cognito.OAuthScope.PROFILE],
+        callbackUrls: [`${webOrigin}/callback`],
+        logoutUrls: [`${webOrigin}/`],
+      },
+      supportedIdentityProviders: [cognito.UserPoolClientIdentityProvider.COGNITO],
+      accessTokenValidity: cdk.Duration.minutes(60),
+      idTokenValidity: cdk.Duration.minutes(60),
+      refreshTokenValidity: cdk.Duration.hours(8),
+    });
+    // マネージドログイン（バージョン2）は、クライアントごとにブランディングが要る
+    new cognito.CfnManagedLoginBranding(this, 'WebClientBranding', {
+      userPoolId: userPool.userPoolId,
+      clientId: webClient.userPoolClientId,
+      useCognitoProvidedValues: true,
+    }).node.addDependency(domain);
+    // Gateway とエージェントの Runtime で、BFF のクライアントのトークンも受け付ける
+    const allowed = [userClient.userPoolClientId, webClient.userPoolClientId];
+    gateway.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
+    agentRuntime.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
+    new cdk.CfnOutput(this, 'WebUrl', { value: webOrigin });
 
     // ---------- 出力 ----------
     new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });

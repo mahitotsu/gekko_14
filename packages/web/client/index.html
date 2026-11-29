@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gekko agent</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; }
+  header { display: flex; gap: 1rem; align-items: center; justify-content: space-between; }
+  #log { border: 1px solid #ccc; border-radius: 6px; padding: 1rem; min-height: 12rem; white-space: pre-wrap; }
+  .user { color: #555; margin-top: 1rem; } .assistant { margin-top: .25rem; }
+  .tool { font-family: ui-monospace, monospace; font-size: .85em; color: #6a4; }
+  .timing { font-family: ui-monospace, monospace; font-size: .8em; color: #888; }
+  .error { color: #c33; }
+  form { display: flex; gap: .5rem; margin-top: 1rem; } textarea { flex: 1; min-height: 3.5rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>gekko agent</h1>
+  <div id="who"></div>
+</header>
+<div id="signin" hidden><a href="/login">Cognito でログイン</a></div>
+<main id="app" hidden>
+  <p>
+    経路: <select id="via"></select>
+    <button id="new" type="button">新しい会話</button>
+    <span class="timing" id="thread"></span>
+  </p>
+  <div id="log"></div>
+  <form id="form">
+    <textarea id="prompt" placeholder="例: AWS MCP で、ap-northeast-1 の Lambda 関数を一覧してください"></textarea>
+    <button id="send" type="submit">送る</button>
+  </form>
+</main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -46,7 +46,9 @@ export type McpTrace = { rpc: string; status: number; ms: number }[];
 
 export async function startMcpProxy(mode: McpMode, credentials: AwsCredentials) {
   const upstream = upstreamOf(mode);
-  const signer = new SignatureV4({ service: upstream.service, region: upstream.region, credentials, sha256: Sha256 });
+  // 認証情報は差し替えられるようにする（ロールセッションは15分で切れるので、実行のたびに作り直す）
+  let current = credentials;
+  const signer = new SignatureV4({ service: upstream.service, region: upstream.region, credentials: async () => current, sha256: Sha256 });
   const secret = crypto.randomBytes(16).toString('hex');
   const trace: McpTrace = [];
 
@@ -82,6 +84,7 @@ export async function startMcpProxy(mode: McpMode, credentials: AwsCredentials) 
     url: `http://127.0.0.1:${port}/${secret}/mcp`,
     upstream: `${upstream.url.origin}${upstream.url.pathname}`,
     trace,
+    setCredentials: (c: AwsCredentials) => { current = c; },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

@@ -316,3 +316,59 @@
 - 試験用の Gateway（`gekko-mcp-try`、CLI で作成）とそのターゲットは削除した。
 - プローブの Runtime（`gekko_probe`）、Gateway のターゲット `probe-runtime`、プローブの実行ロール、ロググループを削除した。中継が受け付ける呼び出し元は、エージェントのロールだけにした。
 - 残した Gateway `gekko-mcp` は、Gateway のあり・なしの比較（bench）に使う。使い終わったら削除する。
+
+## 18. 区間①（Web アプリ → AG-UI のエージェント）: Gateway あり・なしの比較（実機、2026-11-29）
+
+### 構成
+- ブラウザ → Web アプリ（BFF、Lambda Web Functions、`packages/web`）→ エージェント（AgentCore Runtime、HTTP プロトコル、.zip）。
+  - Web アプリへのログインは、Cognito のマネージドログイン（認可コード + PKCE、機密クライアント `web-bff`）。
+  - トークンは DynamoDB にだけ置く。ブラウザに渡すのは、HttpOnly の Cookie に入れたセッション ID だけ。
+- 経路は2つ。A は Gateway（`CUSTOM_JWT`）→ Runtime ターゲット（`JWT_PASSTHROUGH`）。B は Runtime を直接呼ぶ（`CUSTOM_JWT`）。
+- エージェントは AG-UI の SSE を返す。変換には、公式の `@ag-ui/claude-agent-sdk`（0.0.9）の `ClaudeAgentAdapter` を使った。
+  - この統合が求める版に合わせ、Agent SDK は 0.3.306 に固定した。
+- 比較のスクリプト: `bench/agui-bench.mjs`。BFF と同じ呼び方（`@ag-ui/client` の `HttpAgent`）で、A と B を交互に呼ぶ。
+
+### 統合で分かったこと
+- `forwardedProps` で、クライアントが実行の設定を書き換えられる。対象は `resume`、`model`、`maxTurns`、`maxBudgetUsd`、`strictMcpConfig`、`betas` など。
+  - エージェントと BFF の両方で、`forwardedProps` を空にして防いだ。
+- 会話を続けるとき、統合は親のプロセスで会話の記録の有無を確かめる（`getSessionInfo`）。
+  - 子（Claude Code）に別の HOME を渡すと、記録が見つからずに失敗する（「Original SDK session is unavailable」）。
+  - 親と子に同じ `CLAUDE_CONFIG_DIR` を渡して直した。直したあとは、A でも B でも、2回目の発言で前の会話を覚えていた。
+- AG-UI のプロトコルの Runtime は、文書ではコンテナが前提。HTTP プロトコルと .zip のままでも、AG-UI の SSE は Gateway を通って流れた。
+
+### 結果（各3回の中央値、ミリ秒）
+
+| シナリオ | 経路 | 最初のイベント | 最初のテキスト | 全体 | イベントの最大の間隔 | 成功 |
+|---|---|---|---|---|---|---|
+| 短い応答 | A Gateway | 2,386 | 12,474 | 13,814 | 9,421 | 3/3 |
+| 短い応答 | B 直接 | 2,425 | 16,485 | 17,542 | 10,306 | 3/3 |
+| ツール1回 | A Gateway | 2,720 | 16,931 | 17,468 | 8,826 | 3/3 |
+| ツール1回 | B 直接 | 2,554 | 17,527 | 18,090 | 9,393 | 3/3 |
+| ツール3回 | A Gateway | 2,192 | 22,214 | 23,160 | 7,593 | 3/3 |
+| ツール3回 | B 直接 | 2,213 | 23,168 | 23,494 | 7,611 | 3/3 |
+
+- 毎回、新しいスレッド（Runtime の新しいセッション）で測った。
+- Gateway による遅れは見られなかった。差は、Claude の応答時間のばらつきの範囲に収まる。
+- イベントが7〜10秒途切れる区間があっても、SSE は最後まで切れなかった。
+- ブラウザからの通し（Web Functions を含む、1回目の発言）: A は全体 9.4秒、B は 8.2秒。
+- CSV: `bench/results/agui-2026-11-29T11-24-49-956Z.csv`
+
+### 統制: ユーザーごとのレート制限（`GatewayRateLimit`、`$.context.jwt.sub` ごとに1分3回）
+- Runtime ターゲット（HTTP）にも効いた。超えると 429（`{"error":"Rate limit exceeded","metric":"requests","retryAfter":20}`）が約30ミリ秒で返り、Runtime には届かない。
+- 効き方はおおよそだった。15回を続けて送ると、11回が通り、4回が 429 になった。
+  - 文書にも、制限を超えると決まったあとも結果が行き渡るまで時間がかかる、立ち上がりは多めに通す、1秒1回より低い制限はおおよそ、と書かれている。
+  - 回数の上限を厳密に守らせるのは、台帳（段階2）で行う。
+- 別のユーザー（other）は、me が止められているあいだも通った。
+- Runtime が返した 400 を、Gateway は 424（「Received error (400) from runtime」）に変えて返した。AG-UI のクライアントのエラーの扱いで、気をつける点になる。
+
+### 可観測性: Gateway のログ（`APPLICATION_LOGS` を CloudWatch Logs へ）
+- Runtime ターゲット（HTTP）では、1件のリクエストにつき3行が残る（開始、ターゲットの実行、完了）。項目は、リクエスト ID、トレース ID、ターゲット ID。
+- **ユーザー（`sub`）、本文、状態コードは残らない**。429 で止めたリクエストも記録されない。
+  - トークンの形をした文字列も見つからなかった。
+  - ユーザーをたどるには、トレース（レート制限の属性に、判定に使った値が入る）が要る。トレースを使うには、アカウント全体の CloudWatch Transaction Search を有効にする必要があるので、まだ試していない。
+- 当面は、BFF とエージェントのログ（`sub`、スレッド、時間）と、Gateway のリクエスト ID で突き合わせる。
+- メトリクス（`AWS/Bedrock-AgentCore`）には `Invocations`、`Throttles`、`Latency`、`Duration`、`UserErrors`、`SystemErrors` がある。
+
+### 区間①の結論（段階1の時点）
+- **Gateway を通す**。遅れは測れないほど小さく、ストリーミングも会話の続きも壊れない。ユーザーごとのレート制限が、Runtime の手前で効く。
+- 足りないところ: Gateway のログにユーザーが残らないこと、レート制限がおおよそであること。前者はアプリのログとトレースで補い、後者は台帳で補う。
