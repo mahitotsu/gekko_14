@@ -614,31 +614,47 @@ BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─
 
 ### 入れたもの
 - **Runtime 自身のスパン**: 3つの Runtime に、`TRACES` → X-Ray の配信（`CfnDeliverySource`）を付けた。`aws logs describe-configuration-templates --service bedrock-agentcore` に `runtime TRACES XRAY` がある。Runtime ごとに `AgentCore.Runtime.Invoke`（SERVER）が出るようになった。
-- **コードのスパン**: ADOT の Node.js 版（`@aws/aws-distro-opentelemetry-node-autoinstrumentation` 0.15.0）を `NODE_OPTIONS=--require .../register` で読み込んだ。X-Ray の OTLP エンドポイント（`https://xray.<region>.amazonaws.com/v1/traces`）へ直接送る。
+- **コードのスパン**: ADOT の Node.js 版（`@aws/aws-distro-opentelemetry-node-autoinstrumentation` 0.15.0）を `NODE_OPTIONS=--require .../register` で読み込み、自動の計装（http、undici、AWS SDK）を使う。X-Ray の OTLP エンドポイント（`https://xray.<region>.amazonaws.com/v1/traces`）へ直接送る。
   - `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL=http/protobuf` で送り先が X-Ray のとき、ADOT は SigV4 で署名する送信器（`OTLPAwsSpanExporter`）に切り替わる（ADOT のコードで確かめた）。
   - ロールに `xray:GetSamplingRules`・`GetSamplingTargets`・`GetSamplingStatisticSummaries` を足した（`AWSXrayWriteOnlyAccess` と同じ）。
-- **境界のスパンはコードで作る**（`packages/agent/src/tracing.ts`、`packages/connectors/src/tracing.ts`）。
-  - エージェント: 実行（`invoke_agent`、SERVER）は、受け取ったヘッダーの文脈を引き継ぐ。プロキシが、MCP の要求ごとに CLIENT スパン（`mcp tools/call` など）を作り、文脈を Gateway への要求のヘッダーに入れる。Claude Code は MCP の要求に文脈を付けないが、プロキシで結べる。
-  - 中継: `/mcp` の受け取りで SERVER スパンを作る（ヘルスチェックの `ping` は除く）。上流（AWS MCP Server、GitHub の MCP、GitHub の API）と、STS・Identity の呼び出しは、CLIENT スパンにする。呼び先の名前は `peer.service` で付けた。外のサービスには、トレースの文脈を渡さない。
-  - 中継のビルドでは、`@opentelemetry/api` を束ねず、ADOT と一緒に `node_modules` に入れた。
-- **自動の計装は切った**（`OTEL_NODE_DISABLED_INSTRUMENTATIONS=http,undici,aws-sdk,net,dns,fs`）。理由は、実機で次のことが起きたため。
-  - http: エージェントの中のプロキシ（127.0.0.1）が受け取る要求ごとに、親のない新しいトレースが始まる。
-  - undici（fetch）: 手で作った CLIENT スパンと同じ要求に、`POST` のスパンが重なった。呼び先はホスト名になり、図で別の点になった。
-  - AWS SDK: スパンの属性に `aws.auth.account.access_key`（一時認証情報のアクセスキー ID）が入った。
-  - 代わりに、外への呼び出しを足すたびに、`traced(...)` で包む必要がある。
+  - ESM のコード（`"type": "module"`）でも、http と undici の自動の計装は効いた。
+  - 中継は、依存パッケージを束ねずに `node_modules` に入れる形にした。束ねた AWS SDK には、自動の計装が効かない。
+- **コードで足したのは2つだけ**（`packages/*/src/tracing.ts`）。
+  - 文脈の受け渡し: エージェントの中のプロキシは、Claude Code からの要求を受けて Gateway を呼ぶ。この fetch を、実行（`invoke_agent`）の文脈を有効にして呼ぶ。fetch の自動の計装が、その子の CLIENT スパンを作り、文脈をヘッダーに入れる。Claude Code は MCP の要求に文脈を付けないが、ここで結べる。
+  - 意味を載せる内側のスパン: エージェントの `invoke_agent`、MCP のメソッド名とツール名（`mcp tools/call`、`mcp.tool.name`）。
+- **伏せる属性**（`AWS_REDACT_SPAN_ATTRIBUTES`、値を `REDACTED` に置き換える）: AWS SDK の計装が記録する `aws.auth.account.access_key`（一時認証情報のアクセスキー ID）と、`url.query`・`url.full`・`http.url`。
+- **サンプリング**（`OTEL_TRACES_SAMPLER=parentbased_traceidratio`、`OTEL_TRACES_SAMPLER_ARG=0`）: 呼び出し元から続くトレースだけを記録する。入れる前は、Runtime のヘルスチェック（`ping`）と、プロキシへのローカルの要求が、親のない1スパンのトレースとして数分で約200本できた。入れた後は、実行2回に対してトレースが2本になった。
+- **X-Ray のグループ** `gekko-requests`（`AWS::XRay::Group`、`service("<エージェント用 Gateway の ID>")`）: 入口を通るトレースだけで、マップを描く。gekko_13 と同じ考え方。
 
 ### 結果
-- 1回の実行（AWS と GitHub のツールを各1回）が、1本のトレース（約110スパン）になった。
-- つながった経路（X-Ray の `get-service-graph`）:
+- 1回の実行（AWS と GitHub のツールを各1回）が、1本のトレース（約110スパン）になった。同意が要る実行（other、-32042）も1本になった。
+- グループで絞ったサービスグラフ（`aws xray get-service-graph --group-name gekko-requests`）でつながった経路:
   - `gekko-agent` → ツール用 Gateway
   - ツール用 Gateway → `gekko-connector-aws`、`gekko-connector-github`
-  - `gekko-connector-aws` → `AWS MCP Server`、`STS`
-  - `gekko-connector-github` → `GitHub MCP`、`GitHub API`、`BedrockAgentCore`
-- 同意が要る実行（other、-32042）も、1本のトレースになった。
+  - `gekko-connector-aws` → `STS`、`aws-mcp.us-east-1.api.aws:443`
+  - `gekko-connector-github` → `BedrockAgentCore`、`api.githubcopilot.com:443`、`api.github.com:443`
+- 呼び先の名前は、自動の計装が付けるホスト名になる。
 - スパンに、トークン、JWT、同意の URL、アクセスキー ID の文字列はなかった（`aws/spans` を検索）。
 
-### つながらなかったところ（AWS 側の動き）
-- **エージェント用 Gateway → エージェントの Runtime**: Runtime のスパンは同じトレース ID を持つが、親がない。HTTP ターゲットを呼ぶとき、Gateway が親のスパン ID を渡していないと見られる（推定）。ツール用 Gateway（MCP ターゲット）から中継の Runtime へは、親が入る。
-- **Gateway の CLIENT スパンの `UnknownRemoteService`**: Gateway が付ける属性なので変わらない。サービスグラフには、中継の Runtime への線と並んで残る。
-- 中継の Runtime のスパンの親は、Gateway の CLIENT スパン（`InvokeTool.*`）ではなく、その上の SERVER スパン（`InvokeTool`、`ListTools`）になる。
-- BFF からの文脈の受け渡しは、まだ入れていない。エージェント用 Gateway の `InvokeHttp` がトレースの始まりになる。
+### 途中で試して、やめた形
+- はじめは自動の計装を切り、境界と外への呼び出しのスパンをすべてコードで作った。呼び先に読みやすい名前（`AWS MCP Server` など）を付けられる。ただし、呼び出しを足すたびに包む必要がある。
+- 自動の計装を切った理由は、次の3つだった。上のサンプリングと、伏せる属性と、グループで、それぞれ解決できた。
+  - プロキシへのローカルの要求ごとに、親のないトレースができる。
+  - fetch の自動の CLIENT スパンが、手のスパンと重なる。
+  - AWS SDK の計装が、アクセスキー ID を記録する。
+
+### エージェント用 Gateway は、トレースのヘッダーをそのまま通す
+- 親のスパン ID を自分で決めたヘッダー（`X-Amzn-Trace-Id`、`traceparent`）を付けて、エージェントを、直接と、エージェント用 Gateway 経由で呼んだ（本文は空。エージェントは 400 を返す）。
+
+| 呼び方 | エージェントの Runtime のスパン（`AgentCore.Runtime.Invoke`）の親 |
+|---|---|
+| 直接 | 送った親 |
+| エージェント用 Gateway 経由 | 送った親。Gateway の `InvokeHttp` も、送った親の子になる |
+
+- エージェント用 Gateway（HTTP ターゲット）は、受け取ったトレースのヘッダーを書き換えずに Runtime へ渡す。自分の `TargetInvocation` を親に差し替えない。そのため、Gateway と Runtime は、呼び出し元の下で兄弟になり、Gateway → Runtime の線はできない。
+- これまで Runtime のスパンに親がなかったのは、BFF とベンチがトレースのヘッダーを送っていなかったため。Gateway が付けたトレース ID だけが、親なしで届いていた。
+- ツール用 Gateway（MCP ターゲット）は、自分のスパンを親にして中継の Runtime を呼ぶ。中継の Runtime のスパンの親は、Gateway の SERVER スパン（`InvokeTool`、`ListTools`）になる。
+
+### 残ったこと
+- Gateway がターゲットを呼ぶ CLIENT スパンの `UnknownRemoteService` は、Gateway が付ける属性なので変わらない。サービスグラフには、正しい呼び先への線と並んで残る。
+- BFF からの文脈の受け渡しは、まだ入れていない。入れると、ブラウザの1回の操作から1本のトレースになる。エージェント用 Gateway とエージェントは、BFF のスパンの下に並ぶ。

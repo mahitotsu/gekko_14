@@ -12,7 +12,6 @@
 import { BedrockAgentCoreClient, GetResourceOauth2TokenCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { startConnector, type CallContext, type ConnectionEvent, type McpTool, type Upstream } from './core.js';
 import snapshot from './github-tools.json' with { type: 'json' };
-import { traced } from './tracing.js';
 
 const agentcore = new BedrockAgentCoreClient({ region: process.env.AWS_REGION });
 const PROVIDER = process.env.GITHUB_PROVIDER ?? 'github';
@@ -42,11 +41,9 @@ const CHECKS: Check[] = [
 ];
 
 async function github<T>(token: string, path: string): Promise<{ status: number; body?: T }> {
-  // スパンの名前には、パスの形だけを入れる（Organization の名前は入れない）
-  const route = path.replace(/\/orgs\/[^/]+$/, '/orgs/{org}');
-  const res = await traced(`GET ${route}`, 'GitHub API', { 'http.request.method': 'GET', 'server.address': 'api.github.com', 'url.template': route }, () => fetch(`https://api.github.com${path}`, {
+  const res = await fetch(`https://api.github.com${path}`, {
     headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'User-Agent': 'gekko-connector' },
-  }), (r) => r.status);
+  });
   return { status: res.status, body: res.ok ? await res.json() as T : undefined };
 }
 
@@ -67,14 +64,14 @@ async function resolveGithub(ctx: CallContext): Promise<{ event: ConnectionEvent
     return { event: { provider: 'github', status: 'connected', login: verified.login }, token: verified.token };
   }
   verified = undefined;
-  const request = (forceAuthentication: boolean) => traced('BedrockAgentCore.GetResourceOauth2Token', 'AWS::BedrockAgentCore', { 'rpc.system': 'aws-api', 'rpc.service': 'BedrockAgentCore', 'rpc.method': 'GetResourceOauth2Token' }, () => agentcore.send(new GetResourceOauth2TokenCommand({
+  const request = (forceAuthentication: boolean) => agentcore.send(new GetResourceOauth2TokenCommand({
     workloadIdentityToken: ctx.workloadToken,
     resourceCredentialProviderName: PROVIDER,
     oauth2Flow: 'USER_FEDERATION',
     scopes: [], // GitHub App の権限は App の設定で決まる
     resourceOauth2ReturnUrl: RETURN_URL,
     forceAuthentication,
-  })));
+  }));
   let r;
   try { r = await request(false); } catch (e) {
     return { event: { provider: 'github', status: 'error', reasons: [`${(e as Error).name}: ${(e as Error).message}`] } };
@@ -98,7 +95,6 @@ async function resolveGithub(ctx: CallContext): Promise<{ event: ConnectionEvent
 
 startConnector({
   name: 'github',
-  upstreamService: 'GitHub MCP',
   fallbackTools: snapshot.tools as McpTool[],
   consentMessage: (e) => e.status === 'rejected'
     ? `GitHub のアカウント（${e.login ?? '不明'}）を使えません（${(e.reasons ?? []).join('、')}）。別のアカウントでつなぎ直してください。`

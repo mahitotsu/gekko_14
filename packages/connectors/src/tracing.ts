@@ -1,14 +1,14 @@
-// トレースの境界を結ぶ、薄い補助（packages/agent/src/tracing.ts と同じ考え方。中継は上流への呼び出しの補助も持つ）。
+// トレースの補助（packages/agent/src/tracing.ts と同じもの）。
 //
-// スパンの送り先（X-Ray の OTLP）、伝え方（X-Amzn-Trace-Id、traceparent、baggage）、tracer provider は、ADOT
-// （@aws/aws-distro-opentelemetry-node-autoinstrumentation、NODE_OPTIONS で読み込む）が用意する。読み込まれていなければ、
-// ここの関数は何もしない（@opentelemetry/api の既定の no-op）。
+// スパンの大半は、ADOT（@aws/aws-distro-opentelemetry-node-autoinstrumentation、NODE_OPTIONS で読み込む）の自動の計装が作る。
+// 受け取った HTTP の要求（SERVER）、fetch（undici、CLIENT。トレースの文脈をヘッダーに入れる）、AWS SDK の呼び出し（CLIENT）。
+// 送り先（X-Ray の OTLP）と、伏せる属性（AWS_REDACT_SPAN_ATTRIBUTES）も、ADOT の設定で決まる（infra/lib/probe-stack.ts の otelEnv）。
+// ADOT が読み込まれていなければ、ここの関数は何もしない（@opentelemetry/api の既定の no-op）。
 //
-// 自動の計装は使わない（NODE_OPTIONS の設定で切っている。理由は infra/lib/probe-stack.ts の otelEnv）。
-// つながりに要る境界と、外への呼び出しのスパンを、ここの関数で明示的に作る。
-// - 受け取った要求: 呼び出し元（Gateway、Runtime）の文脈を引き継ぐ SERVER スパン
-// - 外への要求: CLIENT スパンを作り、その文脈をヘッダーに入れる
-// スパンの属性には、メソッド名、ツール名、宛先のホスト、状態コードだけを入れる。トークン、引数、URL のクエリは入れない。
+// ここで作るのは、自動の計装では作れないものだけ。
+// - 処理の意味を載せる内側のスパン（invoke_agent、MCP のメソッド名とツール名）
+// - 文脈の受け渡し: 別の要求の中から外へ出るとき（エージェントの中のプロキシ）に、どの実行の子にするかを決める
+// スパンの属性には、メソッド名、ツール名、状態コードだけを入れる。トークン、引数は入れない。
 import type { IncomingHttpHeaders } from 'node:http';
 import { context, propagation, trace, SpanKind, SpanStatusCode, type Attributes, type Context, type Span } from '@opentelemetry/api';
 
@@ -19,23 +19,16 @@ const headerGetter = {
   get: (h: IncomingHttpHeaders, key: string) => h[key.toLowerCase()],
 };
 
-// 受け取った要求のヘッダーから、呼び出し元の文脈を取り出す
-export function extractContext(headers: IncomingHttpHeaders): Context {
-  return propagation.extract(context.active(), headers, headerGetter);
+// 受け取った要求の文脈。http の自動の計装が SERVER スパンを作っていればそれを、なければヘッダーから取り出す。
+export function requestContext(headers: IncomingHttpHeaders): Context {
+  const active = context.active();
+  return trace.getSpan(active) ? active : propagation.extract(active, headers, headerGetter);
 }
 
-export function startServerSpan(name: string, parent: Context, attributes: Attributes = {}): { span: Span; ctx: Context } {
-  const span = tracer.startSpan(name, { kind: SpanKind.SERVER, attributes }, parent);
+// 処理の意味を載せる内側のスパン（INTERNAL）
+export function startInnerSpan(name: string, parent: Context, attributes: Attributes = {}): { span: Span; ctx: Context } {
+  const span = tracer.startSpan(name, { kind: SpanKind.INTERNAL, attributes }, parent);
   return { span, ctx: trace.setSpan(parent, span) };
-}
-
-// 外への要求の CLIENT スパンを作り、その文脈を入れたヘッダーを返す
-export function startClientSpan(name: string, parent: Context, attributes: Attributes = {}): { span: Span; ctx: Context; headers: Record<string, string> } {
-  const span = tracer.startSpan(name, { kind: SpanKind.CLIENT, attributes }, parent);
-  const ctx = trace.setSpan(parent, span);
-  const headers: Record<string, string> = {};
-  propagation.inject(ctx, headers);
-  return { span, ctx, headers };
 }
 
 // スパンを、HTTP の状態コード（と例外）で閉じる
@@ -49,23 +42,9 @@ export function endSpan(span: Span, status?: number, error?: unknown) {
   span.end();
 }
 
-// 指定した文脈を有効にして処理する（中で作るスパンが、この文脈の子になる）
+// 指定した文脈を有効にして処理する（中の fetch や AWS SDK の自動の計装のスパンが、この文脈の子になる）
 export function withContext<T>(ctx: Context, fn: () => T): T {
   return context.with(ctx, fn);
 }
 
 export { ROOT_CONTEXT } from '@opentelemetry/api';
-
-// いま有効な文脈の子の CLIENT スパンで、外への呼び出しを包む。peerService はトレースマップに出る呼び先の名前。
-// 外のサービスには、トレースの文脈を渡さない（ヘッダーを足さない）。
-export async function traced<T>(name: string, peerService: string, attributes: Attributes, fn: () => Promise<T>, statusOf?: (r: T) => number | undefined): Promise<T> {
-  const span = tracer.startSpan(name, { kind: SpanKind.CLIENT, attributes: { 'peer.service': peerService, ...attributes } }, context.active());
-  try {
-    const r = await context.with(trace.setSpan(context.active(), span), fn);
-    endSpan(span, statusOf?.(r));
-    return r;
-  } catch (e) {
-    endSpan(span, undefined, e);
-    throw e;
-  }
-}

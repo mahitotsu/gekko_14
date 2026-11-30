@@ -24,7 +24,7 @@ import { EventEncoder } from '@ag-ui/encoder';
 import { EventType, type BaseEvent, type RunAgentInput } from '@ag-ui/core';
 import { BedrockAgentCoreClient, GetResourceApiKeyCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { startGatewayProxy } from './mcp-proxy.js';
-import { ROOT_CONTEXT, endSpan, extractContext, startServerSpan, traced, withContext } from './tracing.js';
+import { ROOT_CONTEXT, endSpan, requestContext, startInnerSpan, withContext } from './tracing.js';
 
 const PORT = 8080;
 const SUBSCRIPTION_PROVIDER = process.env.SUBSCRIPTION_PROVIDER ?? 'claude-subscription';
@@ -47,11 +47,10 @@ function claimsOf(jwt: string): Record<string, unknown> {
 }
 
 async function subscriptionToken(workloadToken: string): Promise<string> {
-  const r = await traced('BedrockAgentCore.GetResourceApiKey', 'AWS::BedrockAgentCore', { 'rpc.system': 'aws-api', 'rpc.service': 'BedrockAgentCore', 'rpc.method': 'GetResourceApiKey' },
-    () => agentcore.send(new GetResourceApiKeyCommand({
-      workloadIdentityToken: workloadToken,
-      resourceCredentialProviderName: SUBSCRIPTION_PROVIDER,
-    })));
+  const r = await agentcore.send(new GetResourceApiKeyCommand({
+    workloadIdentityToken: workloadToken,
+    resourceCredentialProviderName: SUBSCRIPTION_PROVIDER,
+  }));
   if (!r.apiKey) throw new Error('subscription token not found in AgentCore Identity');
   return r.apiKey;
 }
@@ -132,8 +131,8 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
   input = { ...input, forwardedProps: {} };
   const encoder = new EventEncoder({ accept: header(req, 'Accept') });
 
-  // 実行のスパン。呼び出し元（Gateway、Runtime）のトレースの文脈を引き継ぐ。setup-token の取り出しと MCP の要求は、この子にする。
-  const runSpan = startServerSpan('invoke_agent', extractContext(req.headers), {
+  // 実行のスパン（受け取った要求の SERVER スパンの子）。setup-token の取り出しと MCP の要求は、この子にする。
+  const runSpan = startInnerSpan('invoke_agent', requestContext(req.headers), {
     'gen_ai.operation.name': 'invoke_agent', 'gen_ai.agent.name': 'gekko-agent', 'session.id': sessionId,
   });
   if (!context) context = withContext(runSpan.ctx, () => createContext(sub, workloadToken, sessionId, bearer)).catch((e) => { context = undefined; throw e; });

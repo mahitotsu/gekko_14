@@ -9,6 +9,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import * as xray from 'aws-cdk-lib/aws-xray';
 
 /**
  * 段階1の手順 1-0 で、文書だけでは分からない点を実機で確かめるための最小構成。
@@ -141,9 +142,11 @@ export class ProbeStack extends cdk.Stack {
       new logs.CfnDelivery(this, `${prefix}TraceDelivery`, { deliverySourceName: source.name, deliveryDestinationArn: destination.attrArn }).addDependency(source);
     };
     // コードのスパン: ADOT（Node.js）を読み込み、X-Ray の OTLP エンドポイントへ直接送る（SigV4 で署名される）。
-    // 自動の計装は切る。http と fetch（undici）は、エージェントの中のプロキシへのローカルの要求が別のトレースになり、
-    // 手で作る CLIENT スパンと重複もするため。AWS SDK は、属性に一時認証情報のアクセスキー ID を記録するため。
-    // 境界と外への呼び出しのスパンは、コードで作る（packages/*/src/tracing.ts）。
+    // 自動の計装（http、fetch、AWS SDK）を使う。コードは、意味を載せる内側のスパンと、文脈の受け渡しだけを持つ（packages/*/src/tracing.ts）。
+    // 伏せる属性: AWS SDK の計装が記録する一時認証情報のアクセスキー ID と、URL のクエリ（値を REDACTED に置き換える）。
+    // サンプリング: 呼び出し元（Gateway、Runtime）から続くトレースだけを記録し、このコードから始まるトレースは記録しない。
+    // Runtime のヘルスチェック（ping）と、エージェントの中のプロキシへのローカルの要求が、親のないトレースとして大量にできるため。
+    // マップは、X-Ray のグループ（gekko-requests）で、入口を通るトレースだけにして見る。
     const otelEnv = (serviceName: string): Record<string, string> => ({
       NODE_OPTIONS: '--require @aws/aws-distro-opentelemetry-node-autoinstrumentation/register',
       OTEL_SERVICE_NAME: serviceName,
@@ -153,7 +156,10 @@ export class ProbeStack extends cdk.Stack {
       OTEL_METRICS_EXPORTER: 'none',
       OTEL_LOGS_EXPORTER: 'none',
       OTEL_AWS_APPLICATION_SIGNALS_ENABLED: 'false',
-      OTEL_NODE_DISABLED_INSTRUMENTATIONS: 'http,undici,aws-sdk,net,dns,fs',
+      OTEL_NODE_DISABLED_INSTRUMENTATIONS: 'net,dns,fs',
+      AWS_REDACT_SPAN_ATTRIBUTES: 'aws.auth.account.access_key,aws.remote.resource.account.access_key,url.query,url.full,http.url',
+      OTEL_TRACES_SAMPLER: 'parentbased_traceidratio',
+      OTEL_TRACES_SAMPLER_ARG: '0',
     });
     const xrayWrite = new iam.PolicyStatement({
       actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'xray:GetSamplingRules', 'xray:GetSamplingTargets', 'xray:GetSamplingStatisticSummaries', 'cloudwatch:PutMetricData'],
@@ -182,6 +188,13 @@ export class ProbeStack extends cdk.Stack {
       deliverTraces(prefix, gw.attrGatewayArn, name);
     };
     governGateway('AgentGateway', agentGateway, 'gekko-agent');
+    // 入口（エージェント用 Gateway）を通るトレースだけでマップを描くグループ。プロキシのローカルの要求などの、
+    // 親のない小さなトレースは外れる。CloudWatch のトレースマップで、このグループを選んで見る。
+    new xray.CfnGroup(this, 'RequestsTraceGroup', {
+      groupName: 'gekko-requests',
+      filterExpression: cdk.Fn.join('', ['service("', agentGateway.attrGatewayIdentifier, '")']),
+      insightsConfiguration: { insightsEnabled: false, notificationsEnabled: false },
+    });
     governGateway('ToolsGateway', toolsGateway, 'gekko-tools');
 
 

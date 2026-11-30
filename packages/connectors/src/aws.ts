@@ -9,7 +9,6 @@ import crypto from 'node:crypto';
 import { STSClient, AssumeRoleWithWebIdentityCommand } from '@aws-sdk/client-sts';
 import { SignatureV4 } from '@smithy/signature-v4';
 import { startConnector, type CallContext, type Upstream } from './core.js';
-import { traced } from './tracing.js';
 
 const region = process.env.AWS_REGION;
 // AssumeRoleWithWebIdentity は署名しない呼び出し。この中継の実行ロールの認証情報は使わない。
@@ -44,13 +43,13 @@ function required(name: string): string {
 // 利用者のロールセッション。切れる2分前までは使い回す。
 async function roleSession(ctx: CallContext) {
   if (cached?.creds.expiration && cached.creds.expiration.getTime() - Date.now() > 120_000) return cached;
-  const r = await traced('STS.AssumeRoleWithWebIdentity', 'AWS::STS', { 'rpc.system': 'aws-api', 'rpc.service': 'STS', 'rpc.method': 'AssumeRoleWithWebIdentity' }, () => anonymousSts.send(new AssumeRoleWithWebIdentityCommand({
+  const r = await anonymousSts.send(new AssumeRoleWithWebIdentityCommand({
     RoleArn: required('B5_ROLE_ARN'),
     // セッション名には MCP のセッション ID を入れ、CloudTrail で会話と結びつけられるようにする
     RoleSessionName: `aws-mcp-${ctx.sessionId}`.replace(/[^\w+=,.@-]/g, '_').slice(0, 64),
     WebIdentityToken: ctx.bearer,
     DurationSeconds: 900,
-  })));
+  }));
   const c = r.Credentials;
   if (!c?.AccessKeyId || !c.SecretAccessKey || !c.SessionToken) throw new Error('AssumeRoleWithWebIdentity returned no credentials');
   cached = { creds: { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken, expiration: c.Expiration }, assumedRoleArn: r.AssumedRoleUser?.Arn ?? '' };
@@ -60,7 +59,6 @@ async function roleSession(ctx: CallContext) {
 
 startConnector({
   name: 'aws',
-  upstreamService: 'AWS MCP Server',
   allowTools: ALLOW_TOOLS,
   async resolve(ctx) {
     let session;
