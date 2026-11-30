@@ -8,7 +8,7 @@
 // URL のパスに推測できない値を入れ、同じ環境の他のプロセスから使われにくくする。
 // トレース: Claude Code は MCP の要求にトレースの文脈を付けない。このプロキシは、Gateway への fetch を、実行（invoke_agent）の
 // 文脈を有効にして呼ぶ。fetch の自動の計装が、その子の CLIENT スパンを作り、文脈をヘッダーに入れる。
-// Claude Code からこのプロキシへのローカルの要求も、http の自動の計装で別のトレースになるが、X-Ray のグループ（gekko-requests）では外れる。
+// Claude Code からこのプロキシへのローカルの要求は、親のないトレースになるので、サンプリングの設定で記録しない（infra の otelEnv）。
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';

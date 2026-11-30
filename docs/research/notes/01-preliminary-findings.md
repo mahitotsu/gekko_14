@@ -623,18 +623,24 @@ BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─
   - 文脈の受け渡し: エージェントの中のプロキシは、Claude Code からの要求を受けて Gateway を呼ぶ。この fetch を、実行（`invoke_agent`）の文脈を有効にして呼ぶ。fetch の自動の計装が、その子の CLIENT スパンを作り、文脈をヘッダーに入れる。Claude Code は MCP の要求に文脈を付けないが、ここで結べる。
   - 意味を載せる内側のスパン: エージェントの `invoke_agent`、MCP のメソッド名とツール名（`mcp tools/call`、`mcp.tool.name`）。
 - **伏せる属性**（`AWS_REDACT_SPAN_ATTRIBUTES`、値を `REDACTED` に置き換える）: AWS SDK の計装が記録する `aws.auth.account.access_key`（一時認証情報のアクセスキー ID）と、`url.query`・`url.full`・`http.url`。
-- **サンプリング**（`OTEL_TRACES_SAMPLER=parentbased_traceidratio`、`OTEL_TRACES_SAMPLER_ARG=0`）: 呼び出し元から続くトレースだけを記録する。入れる前は、Runtime のヘルスチェック（`ping`）と、プロキシへのローカルの要求が、親のない1スパンのトレースとして数分で約200本できた。入れた後は、実行2回に対してトレースが2本になった。
-- **X-Ray のグループ** `gekko-requests`（`AWS::XRay::Group`、`service("<エージェント用 Gateway の ID>")`）: 入口を通るトレースだけで、マップを描く。gekko_13 と同じ考え方。
+- **サンプリング**: 入口の BFF は `always_on`（すべて記録する）。その先（エージェント、中継）は `parentbased_traceidratio`（比率0）で、呼び出し元から続くトレースだけを記録する。
+  - 入れる前は、Runtime のヘルスチェック（`ping`）と、プロキシへのローカルの要求が、親のない1スパンのトレースとして数分で約200本できた。入れた後は、実行2回に対してトレースが2本になった。
+  - BFF を「親に従う」（`parentbased_always_on`）にすると、1件も記録されなかった。Lambda（Web Functions）は、関数のトレースが無効でも、`X-Amzn-Trace-Id`（`Sampled=0`）を付けて要求を渡すと見られる（推定）。
+- **X-Ray のグループは作らない**: 入口を通るトレースだけで描くグループ（gekko_13 の `service("entry")` と同じ形）を一度作った。サンプリングを入れた後は、入口を通らないトレースがほとんど記録されないので、グループで絞っても図が変わらなかった。そのため消した。
+- **BFF（Lambda Web Functions）**: BFF にも ADOT を入れ、入口にした。WebFunction にはレイヤーの設定がないので、依存パッケージを束ねずに `node_modules` に入れ、`NODE_OPTIONS` で読み込む。
+  - **ESM の `import` だけで読み込んだ `http` には、自動の計装が当たらない**。ADOT は CommonJS の `require` に割り込んで計装する。BFF では `http` を `require` で読むパッケージがなく、受け取った要求のスパンができなかった（ADOT の詳しいログで、`https` だけに当たっていた）。BFF のコードで `http` を `createRequire` で読み込む形にした。エージェントで効いたのは、依存パッケージが `http` を `require` していたためと見られる。
+  - esbuild のバナー（`createRequire` を宣言する行）と重なって、一度 BFF が起動しなくなった（`Identifier 'createRequire' has already been declared`、502）。依存パッケージを束ねないので、バナーを外した。
 
 ### 結果
-- 1回の実行（AWS と GitHub のツールを各1回）が、1本のトレース（約110スパン）になった。同意が要る実行（other、-32042）も1本になった。
-- グループで絞ったサービスグラフ（`aws xray get-service-graph --group-name gekko-requests`）でつながった経路:
+- ブラウザからの1回の実行（AWS と GitHub のツールを各1回）が、BFF を入口にした1本のトレース（127スパン）になった。同意が要る実行（other、-32042）も1本になった（ベンチから）。
+- サービスグラフ（`aws xray get-service-graph`）でつながった経路:
+  - `gekko-bff` → エージェント用 Gateway、`gekko-agent`、DynamoDB、SSM、Cognito
   - `gekko-agent` → ツール用 Gateway
   - ツール用 Gateway → `gekko-connector-aws`、`gekko-connector-github`
   - `gekko-connector-aws` → `STS`、`aws-mcp.us-east-1.api.aws:443`
   - `gekko-connector-github` → `BedrockAgentCore`、`api.githubcopilot.com:443`、`api.github.com:443`
 - 呼び先の名前は、自動の計装が付けるホスト名になる。
-- スパンに、トークン、JWT、同意の URL、アクセスキー ID の文字列はなかった（`aws/spans` を検索）。
+- スパンに、トークン、JWT、Cookie、同意の URL、アクセスキー ID の文字列はなかった（`aws/spans` を検索）。
 
 ### 途中で試して、やめた形
 - はじめは自動の計装を切り、境界と外への呼び出しのスパンをすべてコードで作った。呼び先に読みやすい名前（`AWS MCP Server` など）を付けられる。ただし、呼び出しを足すたびに包む必要がある。
@@ -653,8 +659,10 @@ BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─
 
 - エージェント用 Gateway（HTTP ターゲット）は、受け取ったトレースのヘッダーを書き換えずに Runtime へ渡す。自分の `TargetInvocation` を親に差し替えない。そのため、Gateway と Runtime は、呼び出し元の下で兄弟になり、Gateway → Runtime の線はできない。
 - これまで Runtime のスパンに親がなかったのは、BFF とベンチがトレースのヘッダーを送っていなかったため。Gateway が付けたトレース ID だけが、親なしで届いていた。
+- BFF を入口にした後は、Gateway の `InvokeHttp` と Runtime の `AgentCore.Runtime.Invoke` が、どちらも BFF の CLIENT スパンの子になった。トレースマップでは、BFF から両方へ線が出る。
 - ツール用 Gateway（MCP ターゲット）は、自分のスパンを親にして中継の Runtime を呼ぶ。中継の Runtime のスパンの親は、Gateway の SERVER スパン（`InvokeTool`、`ListTools`）になる。
 
 ### 残ったこと
 - Gateway がターゲットを呼ぶ CLIENT スパンの `UnknownRemoteService` は、Gateway が付ける属性なので変わらない。サービスグラフには、正しい呼び先への線と並んで残る。
-- BFF からの文脈の受け渡しは、まだ入れていない。入れると、ブラウザの1回の操作から1本のトレースになる。エージェント用 Gateway とエージェントは、BFF のスパンの下に並ぶ。
+- ツール用 Gateway は、トレースマップで2つの点になる。Gateway 自身の点と、fetch の自動の計装がホスト名で付けた呼び先の点。
+- エージェントが接続のたびに送る `server/discover`（400）と `GET`（405）が、エラーの印として図に出る。Claude Code は無視して進むので、実害はない。

@@ -9,7 +9,6 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
-import * as xray from 'aws-cdk-lib/aws-xray';
 
 /**
  * 段階1の手順 1-0 で、文書だけでは分からない点を実機で確かめるための最小構成。
@@ -144,10 +143,10 @@ export class ProbeStack extends cdk.Stack {
     // コードのスパン: ADOT（Node.js）を読み込み、X-Ray の OTLP エンドポイントへ直接送る（SigV4 で署名される）。
     // 自動の計装（http、fetch、AWS SDK）を使う。コードは、意味を載せる内側のスパンと、文脈の受け渡しだけを持つ（packages/*/src/tracing.ts）。
     // 伏せる属性: AWS SDK の計装が記録する一時認証情報のアクセスキー ID と、URL のクエリ（値を REDACTED に置き換える）。
-    // サンプリング: 呼び出し元（Gateway、Runtime）から続くトレースだけを記録し、このコードから始まるトレースは記録しない。
-    // Runtime のヘルスチェック（ping）と、エージェントの中のプロキシへのローカルの要求が、親のないトレースとして大量にできるため。
-    // マップは、X-Ray のグループ（gekko-requests）で、入口を通るトレースだけにして見る。
-    const otelEnv = (serviceName: string): Record<string, string> => ({
+    // サンプリング: 入口（BFF）はすべて記録する。その先（エージェント、中継）は、呼び出し元から続くトレースだけを記録し、
+    // 自分から始まるトレースは記録しない。Runtime のヘルスチェック（ping）と、エージェントの中のプロキシへのローカルの要求が、
+    // 親のないトレースとして大量にできるため。
+    const otelEnv = (serviceName: string, entry = false): Record<string, string> => ({
       NODE_OPTIONS: '--require @aws/aws-distro-opentelemetry-node-autoinstrumentation/register',
       OTEL_SERVICE_NAME: serviceName,
       OTEL_TRACES_EXPORTER: 'otlp',
@@ -158,8 +157,11 @@ export class ProbeStack extends cdk.Stack {
       OTEL_AWS_APPLICATION_SIGNALS_ENABLED: 'false',
       OTEL_NODE_DISABLED_INSTRUMENTATIONS: 'net,dns,fs',
       AWS_REDACT_SPAN_ATTRIBUTES: 'aws.auth.account.access_key,aws.remote.resource.account.access_key,url.query,url.full,http.url',
-      OTEL_TRACES_SAMPLER: 'parentbased_traceidratio',
-      OTEL_TRACES_SAMPLER_ARG: '0',
+      ...(entry
+        // 入口は、受け取った要求のトレースのヘッダーに関係なく記録する。Lambda（Web Functions）は、関数のトレースが無効でも
+        // X-Amzn-Trace-Id（Sampled=0）を付けて渡すので、親に従う設定では、すべて捨てられる。
+        ? { OTEL_TRACES_SAMPLER: 'always_on' }
+        : { OTEL_TRACES_SAMPLER: 'parentbased_traceidratio', OTEL_TRACES_SAMPLER_ARG: '0' }),
     });
     const xrayWrite = new iam.PolicyStatement({
       actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'xray:GetSamplingRules', 'xray:GetSamplingTargets', 'xray:GetSamplingStatisticSummaries', 'cloudwatch:PutMetricData'],
@@ -188,13 +190,6 @@ export class ProbeStack extends cdk.Stack {
       deliverTraces(prefix, gw.attrGatewayArn, name);
     };
     governGateway('AgentGateway', agentGateway, 'gekko-agent');
-    // 入口（エージェント用 Gateway）を通るトレースだけでマップを描くグループ。プロキシのローカルの要求などの、
-    // 親のない小さなトレースは外れる。CloudWatch のトレースマップで、このグループを選んで見る。
-    new xray.CfnGroup(this, 'RequestsTraceGroup', {
-      groupName: 'gekko-requests',
-      filterExpression: cdk.Fn.join('', ['service("', agentGateway.attrGatewayIdentifier, '")']),
-      insightsConfiguration: { insightsEnabled: false, notificationsEnabled: false },
-    });
     governGateway('ToolsGateway', toolsGateway, 'gekko-tools');
 
 
@@ -460,6 +455,7 @@ export class ProbeStack extends cdk.Stack {
     const webLogs = new logs.LogGroup(this, 'WebLogGroup', { logGroupName: '/aws/lambda/web/gekko-probe-web', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY });
     const webLogsLocal = new logs.LogGroup(this, 'WebLogGroupLocal', { logGroupName: '/aws/lambda/web/gekko-probe-web.local', retention: logs.RetentionDays.ONE_WEEK, removalPolicy: cdk.RemovalPolicy.DESTROY });
     webLogs.grantWrite(webRole);
+    webRole.addToPolicy(xrayWrite);
     webLogsLocal.grantWrite(webRole);
     const web = new lambda.WebFunction(this, 'Web', {
       code: lambda.WebFunctionCode.fromAssetToManagedBucket(path.join(__dirname, '../../packages/web/.build')),
@@ -475,6 +471,8 @@ export class ProbeStack extends cdk.Stack {
         CONFIG_PARAMETER: webConfigName,
         // BFF はエージェントの URL をメモリに持つ。接続先を変えたら、この値を上げて新しい版にする。
         AGENT_URLS_REVISION: '7',
+        // トレース: BFF が入口。ブラウザの1回の要求から、エージェント用 Gateway、エージェント、ツールまでを1本にする
+        ...otelEnv('gekko-bff', true),
       },
       logGroup: webLogs,
     });

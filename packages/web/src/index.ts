@@ -6,7 +6,8 @@
 //   SSE をそのまま流す。経路は AgentCore Gateway 経由だけ（Runtime を直接呼ぶ経路との比較は済んだ。ノートの18節）。
 //
 // トークン、secret、Cookie の値はログに出さない。
-import http from 'node:http';
+import { createRequire } from 'node:module';
+import type * as Http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -14,6 +15,10 @@ import { DynamoDBClient, GetItemCommand, PutItemCommand, DeleteItemCommand, Upda
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
 import { BedrockAgentCoreClient, CompleteResourceTokenAuthCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { CognitoIdentityProviderClient, DescribeUserPoolClientCommand, ListUserPoolClientsCommand } from '@aws-sdk/client-cognito-identity-provider';
+
+// http は require で読み込む。ADOT（NODE_OPTIONS で読み込む）の http の自動の計装は、require の読み込みに割り込んで当たる。
+// ESM の import だけで読み込むと当たらず、受け取った要求のスパン（トレースの入口）ができない。
+const http = createRequire(import.meta.url)('node:http') as typeof Http;
 
 const env = (name: string) => { const v = process.env[name]; if (!v) throw new Error(`${name} is not set`); return v; };
 const COGNITO_DOMAIN = env('COGNITO_DOMAIN');           // https://<prefix>.auth.<region>.amazoncognito.com
@@ -94,12 +99,12 @@ async function deleteItem(kind: string, raw: string) {
   await ddb.send(new DeleteItemCommand({ TableName: TABLE, Key: keyOf(kind, raw) }));
 }
 
-function cookies(req: http.IncomingMessage): Record<string, string> {
+function cookies(req: Http.IncomingMessage): Record<string, string> {
   return Object.fromEntries((req.headers.cookie ?? '').split(';').map((c) => c.trim().split('=')).filter((p) => p.length === 2).map(([k, v]) => [k, decodeURIComponent(v!)]));
 }
 const cookie = (name: string, value: string, maxAge: number) => `${name}=${encodeURIComponent(value)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`;
 
-async function currentSession(req: http.IncomingMessage): Promise<{ sid: string; s: Session } | undefined> {
+async function currentSession(req: Http.IncomingMessage): Promise<{ sid: string; s: Session } | undefined> {
   const sid = cookies(req).gk_sid;
   if (!sid) return undefined;
   const s = await getItem<Session>('session', sid);
@@ -119,9 +124,9 @@ async function currentSession(req: http.IncomingMessage): Promise<{ sid: string;
 }
 
 // ---------- ハンドラー ----------
-const origin = (req: http.IncomingMessage) => `https://${req.headers.host}`;
+const origin = (req: Http.IncomingMessage) => `https://${req.headers.host}`;
 
-async function login(req: http.IncomingMessage, res: http.ServerResponse) {
+async function login(req: Http.IncomingMessage, res: Http.ServerResponse) {
   await loadClient();
   const state = crypto.randomBytes(24).toString('base64url');
   const verifier = crypto.randomBytes(48).toString('base64url');
@@ -134,7 +139,7 @@ async function login(req: http.IncomingMessage, res: http.ServerResponse) {
   res.writeHead(302, { Location: `${COGNITO_DOMAIN}/oauth2/authorize?${q}`, 'Set-Cookie': cookie('gk_login', state, 600) }).end();
 }
 
-async function callback(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+async function callback(req: Http.IncomingMessage, res: Http.ServerResponse, url: URL) {
   await loadClient();
   const state = url.searchParams.get('state') ?? '';
   const code = url.searchParams.get('code') ?? '';
@@ -153,7 +158,7 @@ async function callback(req: http.IncomingMessage, res: http.ServerResponse, url
   res.writeHead(302, { Location: '/', 'Set-Cookie': [cookie('gk_sid', sid, SESSION_TTL_S), cookie('gk_login', '', 0)] }).end();
 }
 
-async function logout(req: http.IncomingMessage, res: http.ServerResponse) {
+async function logout(req: Http.IncomingMessage, res: Http.ServerResponse) {
   await loadClient();
   const sid = cookies(req).gk_sid;
   if (sid) await deleteItem('session', sid);
@@ -161,7 +166,7 @@ async function logout(req: http.IncomingMessage, res: http.ServerResponse) {
   res.writeHead(302, { Location: `${COGNITO_DOMAIN}/logout?${q}`, 'Set-Cookie': cookie('gk_sid', '', 0) }).end();
 }
 
-async function agent(req: http.IncomingMessage, res: http.ServerResponse) {
+async function agent(req: Http.IncomingMessage, res: Http.ServerResponse) {
   // 同じオリジンからのリクエストだけを受け付ける（SameSite=Lax に加えた CSRF 対策）
   if (req.headers.origin !== origin(req)) return json(res, 403, { error: 'cross-origin request' });
   const cur = await currentSession(req);
@@ -217,7 +222,7 @@ async function agent(req: http.IncomingMessage, res: http.ServerResponse) {
 
 // 3LO の同意のあとの戻り先。Identity が session_id を付けてブラウザをここへ戻す。
 // Cookie のセッションの持ち主のトークンで CompleteResourceTokenAuth を呼ぶ。同意を始めた人と違えば、Identity が拒否する。
-async function connectCallback(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+async function connectCallback(req: Http.IncomingMessage, res: Http.ServerResponse, url: URL) {
   const sessionUri = url.searchParams.get('session_id') ?? '';
   const cur = await currentSession(req);
   if (!cur) return page(res, 401, 'ログインしていません。元のタブでログインしてから、もう一度接続してください。');
@@ -234,20 +239,20 @@ async function connectCallback(req: http.IncomingMessage, res: http.ServerRespon
   page(res, 200, 'GitHub に接続しました。このタブを閉じて、元のタブでもう一度送ってください。');
 }
 
-function page(res: http.ServerResponse, status: number, message: string) {
+function page(res: Http.ServerResponse, status: number, message: string) {
   const esc = message.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]!));
   res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'" })
     .end(`<!doctype html><html lang="ja"><meta charset="utf-8"><title>gekko agent</title><p>${esc}</p></html>`);
 }
 
-async function me(req: http.IncomingMessage, res: http.ServerResponse) {
+async function me(req: Http.IncomingMessage, res: Http.ServerResponse) {
   const cur = await currentSession(req);
   if (!cur) return json(res, 401, { error: 'login required' });
   json(res, 200, { username: cur.s.username, sub: cur.s.sub });
 }
 
 // ---------- 小物 ----------
-function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
+function readBody(req: Http.IncomingMessage, limit: number): Promise<string> {
   return new Promise((resolve, reject) => {
     let raw = '';
     req.on('data', (c) => { raw += c; if (raw.length > limit) { reject(new Error('body too large')); req.destroy(); } });
@@ -255,15 +260,15 @@ function readBody(req: http.IncomingMessage, limit: number): Promise<string> {
     req.on('error', reject);
   });
 }
-function json(res: http.ServerResponse, status: number, body: unknown) {
+function json(res: Http.ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(body));
 }
-function text(res: http.ServerResponse, status: number, body: string) {
+function text(res: Http.ServerResponse, status: number, body: string) {
   res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' }).end(body);
 }
 const STATIC: Record<string, string> = { '/': 'index.html', '/app.js': 'app.js' };
 const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
-function serveStatic(res: http.ServerResponse, file: string) {
+function serveStatic(res: Http.ServerResponse, file: string) {
   const body = fs.readFileSync(path.join(PUBLIC_DIR, file));
   res.writeHead(200, {
     'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream',
