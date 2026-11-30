@@ -666,3 +666,21 @@ BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─
 - Gateway がターゲットを呼ぶ CLIENT スパンの `UnknownRemoteService` は、Gateway が付ける属性なので変わらない。サービスグラフには、正しい呼び先への線と並んで残る。
 - ツール用 Gateway は、トレースマップで2つの点になる。Gateway 自身の点と、fetch の自動の計装がホスト名で付けた呼び先の点。
 - エージェントが接続のたびに送る `server/discover`（400）と `GET`（405）が、エラーの印として図に出る。Claude Code は無視して進むので、実害はない。
+
+### `UnknownRemoteService` を図から消す方法は、なかった（2026-12-01）
+- 結論: `UnknownRemoteService` の点は、正しい呼び先への線と並んで残るものとして受け入れる。直すには、Gateway がターゲットを呼ぶスパンに呼び先を正しく付けるよう、AWS に要望を出すことになる。
+- **フィルタ式で除く**: X-Ray のフィルタ式（グループの条件と同じもの）は、点ではなく、トレースを丸ごと選ぶ。直近50分のトレースで比べた（`aws xray get-trace-summaries`）。
+
+| 条件 | トレースの本数 |
+|---|---|
+| 条件なし | 647 |
+| `service("gekko-bff")` | 16 |
+| `service("gekko-bff") AND !service("UnknownRemoteService")` | 15 |
+
+  - 減った1本は、エージェントを実行したトレースだった。エージェントを実行するトレースには、Gateway のスパンの `UnknownRemoteService` が必ず含まれるので、除くと見たいトレースが消える。
+- **Gateway のトレースの配信を止める**: 点は消えるが、Gateway の点と、ユーザー（`jwt.sub`）やレート制限の判定の記録も消える。中継の Runtime のスパンは Gateway のスパンを親にしているので、親がなくなって図が崩れる。
+- **属性を書き換える**: Gateway のスパンは AWS が X-Ray へ直接送る。ADOT の伏せる設定も、こちらのコードも、途中に入れない。
+- **コレクターに向ける**: 向けられるのは、自分たちのコード（BFF、エージェント、中継）のスパンだけ。AgentCore 自身のスパン（Gateway、Runtime）の配信先は X-Ray だけで（`aws logs describe-configuration-templates --service bedrock-agentcore` の `gateway TRACES XRAY`、`runtime TRACES XRAY`）、コレクターを通らない。
+  - コレクターで得られるのは、自分たちのスパンの見た目の調整（ツール用 Gateway のホスト名の点の名前を変えるなど）だけ。
+  - Runtime と Web Functions には、横に並べて動かす入れ物（サイドカー）がない。そのため、コレクターを別に常時動かす（ECS か EC2）費用と経路が増える。採らない。
+- CloudWatch の画面に、特定の点を隠す表示の機能があるかは確かめていない。
