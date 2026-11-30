@@ -134,6 +134,32 @@ export class ProbeStack extends cdk.Stack {
       exceptionLevel: 'DEBUG',
     });
 
+    // トレース（X-Ray、Transaction Search で aws/spans に入る）を配信する。Gateway と Runtime に付ける。
+    const deliverTraces = (prefix: string, resourceArn: string, name: string) => {
+      const source = new logs.CfnDeliverySource(this, `${prefix}TraceSource`, { name: `${name}-traces`, logType: 'TRACES', resourceArn });
+      const destination = new logs.CfnDeliveryDestination(this, `${prefix}TraceDestination`, { name: `${name}-traces`, deliveryDestinationType: 'XRAY' });
+      new logs.CfnDelivery(this, `${prefix}TraceDelivery`, { deliverySourceName: source.name, deliveryDestinationArn: destination.attrArn }).addDependency(source);
+    };
+    // コードのスパン: ADOT（Node.js）を読み込み、X-Ray の OTLP エンドポイントへ直接送る（SigV4 で署名される）。
+    // 自動の計装は切る。http と fetch（undici）は、エージェントの中のプロキシへのローカルの要求が別のトレースになり、
+    // 手で作る CLIENT スパンと重複もするため。AWS SDK は、属性に一時認証情報のアクセスキー ID を記録するため。
+    // 境界と外への呼び出しのスパンは、コードで作る（packages/*/src/tracing.ts）。
+    const otelEnv = (serviceName: string): Record<string, string> => ({
+      NODE_OPTIONS: '--require @aws/aws-distro-opentelemetry-node-autoinstrumentation/register',
+      OTEL_SERVICE_NAME: serviceName,
+      OTEL_TRACES_EXPORTER: 'otlp',
+      OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: 'http/protobuf',
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `https://xray.${this.region}.amazonaws.com/v1/traces`,
+      OTEL_METRICS_EXPORTER: 'none',
+      OTEL_LOGS_EXPORTER: 'none',
+      OTEL_AWS_APPLICATION_SIGNALS_ENABLED: 'false',
+      OTEL_NODE_DISABLED_INSTRUMENTATIONS: 'http,undici,aws-sdk,net,dns,fs',
+    });
+    const xrayWrite = new iam.PolicyStatement({
+      actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'xray:GetSamplingRules', 'xray:GetSamplingTargets', 'xray:GetSamplingStatisticSummaries', 'cloudwatch:PutMetricData'],
+      resources: ['*'],
+    });
+
     // 統制と可観測性（両方の Gateway に付ける）
     const governGateway = (prefix: string, gw: agentcore.CfnGateway, name: string) => {
       // Cognito のユーザー（sub）ごとのレート制限（1分3回で効くことを確かめたあと、1分120回にした）
@@ -152,10 +178,8 @@ export class ProbeStack extends cdk.Stack {
       const logSource = new logs.CfnDeliverySource(this, `${prefix}LogSource`, { name: `${name}-logs`, logType: 'APPLICATION_LOGS', resourceArn: gw.attrGatewayArn });
       const logDestination = new logs.CfnDeliveryDestination(this, `${prefix}LogDestination`, { name: `${name}-logs`, destinationResourceArn: logGroup.logGroupArn });
       new logs.CfnDelivery(this, `${prefix}LogDelivery`, { deliverySourceName: logSource.name, deliveryDestinationArn: logDestination.attrArn }).addDependency(logSource);
-      // トレース（X-Ray、Transaction Search で aws/spans に入る）。レート制限の判定に使った値（sub）などが、スパンの属性に入る。
-      const traceSource = new logs.CfnDeliverySource(this, `${prefix}TraceSource`, { name: `${name}-traces`, logType: 'TRACES', resourceArn: gw.attrGatewayArn });
-      const traceDestination = new logs.CfnDeliveryDestination(this, `${prefix}TraceDestination`, { name: `${name}-traces`, deliveryDestinationType: 'XRAY' });
-      new logs.CfnDelivery(this, `${prefix}TraceDelivery`, { deliverySourceName: traceSource.name, deliveryDestinationArn: traceDestination.attrArn }).addDependency(traceSource);
+      // トレース。レート制限の判定に使った値（sub）などが、スパンの属性に入る。
+      deliverTraces(prefix, gw.attrGatewayArn, name);
     };
     governGateway('AgentGateway', agentGateway, 'gekko-agent');
     governGateway('ToolsGateway', toolsGateway, 'gekko-tools');
@@ -266,10 +290,7 @@ export class ProbeStack extends cdk.Stack {
       actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams', 'logs:DescribeLogGroups'],
       resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*`],
     }));
-    agentRole.addToPolicy(new iam.PolicyStatement({
-      actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'cloudwatch:PutMetricData'],
-      resources: ['*'],
-    }));
+    agentRole.addToPolicy(xrayWrite);
     // setup-token の provider からの取り出しだけを許可する
     const subscriptionProvider = 'claude-subscription';
     agentRole.addToPolicy(new iam.PolicyStatement({
@@ -306,12 +327,15 @@ export class ProbeStack extends cdk.Stack {
         MAX_TURNS: '6',
         // つなぎ先（AWS MCP、GitHub の MCP）へは、ツール用 Gateway（MCP）を通してだけ出る
         TOOLS_GATEWAY_URL: toolsGateway.attrGatewayUrl,
+        ...otelEnv('gekko-agent'),
       },
       lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
     };
     // AGUI プロトコルの Runtime（文書はコンテナを前提とするが、.zip でも作れた）。HTTP プロトコルとの比較はノートの19節。
     const agentRuntime = new agentcore.CfnRuntime(this, 'AguiRuntime', { ...agentRuntimeProps, agentRuntimeName: 'gekko_agent_agui', protocolConfiguration: 'AGUI' });
     agentRuntime.node.addDependency(agentRole);
+    // Runtime 自身のスパン（呼び出しの受け付け）。Gateway の CLIENT スパンの呼び先が、これで分かるようになる。
+    deliverTraces('AguiRuntime', agentRuntime.attrAgentRuntimeArn, 'gekko-agent-runtime');
 
     agentGatewayRole.addToPolicy(new iam.PolicyStatement({
       actions: ['bedrock-agentcore:InvokeAgentRuntime'],
@@ -337,7 +361,7 @@ export class ProbeStack extends cdk.Stack {
         actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams', 'logs:DescribeLogGroups'],
         resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*`],
       }));
-      role.addToPolicy(new iam.PolicyStatement({ actions: ['xray:PutTraceSegments', 'xray:PutTelemetryRecords', 'cloudwatch:PutMetricData'], resources: ['*'] }));
+      role.addToPolicy(xrayWrite);
     }
     // connector-aws: Gateway が交換したトークンで、そのまま AssumeRoleWithWebIdentity する（署名しない呼び出しなので、権限は要らない）。
     // connector-github: GitHub の 3LO（github の provider だけ）と、Identity が代わりに読む client secret
@@ -359,7 +383,7 @@ export class ProbeStack extends cdk.Stack {
         agentRuntimeArtifact: { codeConfiguration: { code: { s3: { bucket: connectorCode.s3BucketName, prefix: connectorCode.s3ObjectKey } }, runtime: 'NODE_22', entryPoint: [entry] } },
         authorizerConfiguration: { customJwtAuthorizer: { discoveryUrl, allowedAudience: [audience] } },
         requestHeaderConfiguration: { requestHeaderAllowlist: ['Authorization'] },
-        environmentVariables: env,
+        environmentVariables: { ...env, ...otelEnv(name.replace(/_/g, '-')) },
         lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
       });
       rt.node.addDependency(role);
@@ -371,6 +395,8 @@ export class ProbeStack extends cdk.Stack {
     const connectorGithub = connectorRuntime('ConnectorGithubRuntime', 'gekko_connector_github', connectorGithubRole, 'github-main.js', githubConnectorAudience, {
       GITHUB_PROVIDER: 'github', GITHUB_ORG: this.node.tryGetContext('githubOrg') ?? '',
     });
+    deliverTraces('ConnectorAwsRuntime', connectorAws.attrAgentRuntimeArn, 'gekko-connector-aws');
+    deliverTraces('ConnectorGithubRuntime', connectorGithub.attrAgentRuntimeArn, 'gekko-connector-github');
     // MCP のターゲット。ツールの名前は <ターゲット>___<ツール> になる。
     // - listingMode DYNAMIC: ツールの一覧を、呼ばれた時点で利用者のトークンで取る（利用者ごとに使えるものが違うため）
     // - OAUTH + TOKEN_EXCHANGE: MCP サーバーのターゲットはトークンのパススルーに対応しないので、利用者の JWT を交換して渡す

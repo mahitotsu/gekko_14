@@ -6,9 +6,13 @@
 // このローカルの中継が付けるのは、利用者の JWT（Runtime から受け取ったもの。実行のたびに新しいものに差し替える）だけ。
 // JWT は Claude Code には渡さない。MCP のセッション（Mcp-Session-Id）は、Claude Code と Gateway の間でそのまま通す。
 // URL のパスに推測できない値を入れ、同じ環境の他のプロセスから使われにくくする。
+// トレース: Claude Code は MCP の要求にトレースの文脈を付けない。このプロキシが、実行のスパンの子の CLIENT スパンを作り、
+// その文脈を Gateway への要求のヘッダーに入れる。これで、エージェントとツール用 Gateway が1本のトレースにつながる。
 import http from 'node:http';
 import crypto from 'node:crypto';
 import type { AddressInfo } from 'node:net';
+import type { Context } from '@opentelemetry/api';
+import { ROOT_CONTEXT, endSpan, startClientSpan, withContext } from './tracing.js';
 
 export type McpTrace = { rpc: string; status: number; ms: number }[];
 
@@ -28,6 +32,7 @@ export async function startGatewayProxy(gatewayUrl: string) {
   const secret = crypto.randomBytes(16).toString('hex');
   const trace: McpTrace = [];
   let bearer = '';
+  let runContext: Context = ROOT_CONTEXT; // 実行中の実行（invoke_agent）のスパンの文脈
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -42,16 +47,31 @@ export async function startGatewayProxy(gatewayUrl: string) {
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: local.id, result: local.result }));
         return;
       }
-      const headers: Record<string, string> = { authorization: `Bearer ${bearer}` };
+      const rpc = req.method === 'POST' ? rpcName(body) : String(req.method);
+      const [method, tool] = rpc.split(':');
+      const client = startClientSpan(`mcp ${method}`, runContext, {
+        'rpc.system': 'jsonrpc', 'rpc.method': method, ...(tool ? { 'mcp.tool.name': tool } : {}),
+        // 呼び先の名前は、ツール用 Gateway のスパンのサービス名（ホスト名の先頭）にそろえる
+        'server.address': url.host, 'peer.service': url.hostname.split('.')[0],
+      });
+      const headers: Record<string, string> = { ...client.headers, authorization: `Bearer ${bearer}` };
       for (const h of PASS_REQUEST) { const v = req.headers[h]; if (typeof v === 'string') headers[h] = v; }
       const started = Date.now();
-      const up = await fetch(url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined });
-      trace.push({ rpc: req.method === 'POST' ? rpcName(body) : String(req.method), status: up.status, ms: Date.now() - started });
-      const out: Record<string, string> = {};
-      for (const h of PASS_RESPONSE) { const v = up.headers.get(h); if (v) out[h] = v; }
-      res.writeHead(up.status, out);
-      if (up.body) for await (const c of up.body) res.write(c);
-      res.end();
+      let status: number | undefined;
+      try {
+        const up = await withContext(client.ctx, () => fetch(url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined }));
+        status = up.status;
+        trace.push({ rpc, status: up.status, ms: Date.now() - started });
+        const out: Record<string, string> = {};
+        for (const h of PASS_RESPONSE) { const v = up.headers.get(h); if (v) out[h] = v; }
+        res.writeHead(up.status, out);
+        if (up.body) for await (const c of up.body) res.write(c);
+        res.end();
+        endSpan(client.span, status);
+      } catch (e) {
+        endSpan(client.span, status, e);
+        throw e;
+      }
     } catch (e) {
       console.error(JSON.stringify({ event: 'gateway-proxy-error', message: (e as Error).message }));
       if (!res.headersSent) res.writeHead(502);
@@ -65,6 +85,8 @@ export async function startGatewayProxy(gatewayUrl: string) {
     url: `http://127.0.0.1:${port}/${secret}/mcp`,
     trace,
     setBearer: (b: string) => { bearer = b; },
+    // 実行ごとに、その実行のスパンの文脈を入れる（実行の外の要求は、新しいトレースになる）
+    setTraceContext: (ctx: Context) => { runContext = ctx; },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

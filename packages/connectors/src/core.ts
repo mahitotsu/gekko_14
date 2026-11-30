@@ -12,8 +12,11 @@
 //   - それ以外（認証情報を作れない）→ tools/call にツールのエラー（isError）を返す。
 //   - tools/list には、つなぎ先ごとの写し（fallbackTools）を返す。ツールが見えないと呼ばれず、同意を求める機会がないため。
 // - 記録には、利用者（sub）、つなぎ先、JSON-RPC のメソッドとツールの名前、上流の状態コード、時間だけを残す。
+// - トレース: Gateway から受け取った文脈を引き継ぐ SERVER スパンを作り、上流への呼び出しを CLIENT スパンにする（tracing.ts）。
+//   トレースマップに、上流（AWS MCP Server、GitHub）が呼び先として出る。ヘルスチェックの ping はスパンにしない。
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { endSpan, extractContext, startServerSpan, traced, withContext } from './tracing.js';
 
 export type ConnectionEvent = {
   provider: string;
@@ -40,6 +43,8 @@ export type McpTool = { name: string; [k: string]: unknown };
 
 export type Connector = {
   name: string;
+  // トレースマップに出る、上流の MCP サーバーの名前
+  upstreamService: string;
   // 接続の状態を確かめる（照合を含む）。使えるときだけ upstream を返す。
   resolve: (ctx: CallContext) => Promise<{ event: ConnectionEvent; upstream?: Upstream }>;
   // 使えないときに tools/list で返す一覧（上流の一覧の写し）
@@ -71,7 +76,9 @@ export function startConnector(connector: Connector) {
   async function send(up: Upstream, body: string): Promise<Response> {
     const extra: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
     if (upstreamSession) extra['mcp-session-id'] = upstreamSession;
-    return fetch(up.url, { method: 'POST', headers: await up.headers(body, extra), body });
+    const method = rpcName(safeParse(body));
+    return traced(`mcp ${method.split(':')[0]}`, connector.upstreamService, { 'rpc.system': 'jsonrpc', 'rpc.method': method.split(':')[0], 'server.address': up.url.host },
+      async () => fetch(up.url, { method: 'POST', headers: await up.headers(body, extra), body }), (r) => r.status);
   }
 
   // 上流とのセッションを作る（initialize と initialized の通知）
@@ -102,6 +109,19 @@ export function startConnector(connector: Connector) {
     try { msg = JSON.parse(raw); } catch { return json(res, 400, { error: 'invalid json' }); }
     // Runtime のヘルスチェックは、認証なしの MCP の ping を POST /mcp に送る。2xx を返さないと、Runtime が起動しない。
     if (msg.method === 'ping') return json(res, 200, { jsonrpc: '2.0', id: msg.id, result: {} });
+    // Gateway の文脈を引き継ぐ SERVER スパン。中の上流への呼び出しは、この子になる。
+    const [method, tool] = rpcName(msg).split(':');
+    const server = startServerSpan(`mcp ${method}`, extractContext(req.headers), {
+      'rpc.system': 'jsonrpc', 'rpc.method': method, ...(tool ? { 'mcp.tool.name': tool } : {}), 'gekko.connector': connector.name,
+    });
+    try {
+      await withContext(server.ctx, () => handleRpc(req, res, raw, msg, started));
+    } finally {
+      endSpan(server.span, res.statusCode);
+    }
+  }
+
+  async function handleRpc(req: http.IncomingMessage, res: http.ServerResponse, raw: string, msg: Rpc, started: number) {
     const bearer = (header(req, 'Authorization') ?? '').replace(/^Bearer /, '');
     const claims = bearer ? claimsOf(bearer) : {}; // Runtime の authorizer で検証済み（aud がこの中継のもの）
     const workloadToken = header(req, 'WorkloadAccessToken');
@@ -198,6 +218,10 @@ export function startConnector(connector: Connector) {
     res.writeHead(404).end();
   });
   server.listen(8000, '0.0.0.0', () => console.log(`connector ${connector.name} listening on 8000`));
+}
+
+function safeParse(body: string): Rpc {
+  try { return JSON.parse(body); } catch { return {}; }
 }
 
 function defaultInit() {
