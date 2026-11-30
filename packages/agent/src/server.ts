@@ -5,8 +5,10 @@
 //   → このサーバーが workload access token で AgentCore Identity から setup-token を取り出す
 //   → Claude Code（Agent SDK の子プロセス）に CLAUDE_CODE_OAUTH_TOKEN として渡す
 //
-// つなぎ先（AWS MCP、GitHub の MCP）へは、Gateway を通してだけ出る（mcp-proxy.ts）。認証の付け方は Gateway の背後の中継
-// （packages/connectors）が受け持つ。このサーバーは、ユーザーの JWT を付けて Gateway を呼ぶだけで、外の認証情報を持たない。
+// つなぎ先（AWS MCP、GitHub の MCP）へは、ツール用 Gateway（MCP）を通してだけ出る（mcp-proxy.ts）。認証の付け方は Gateway の背後の
+// 中継（packages/connectors）が受け持つ。このサーバーは、ユーザーの JWT を付けて Gateway を呼ぶだけで、外の認証情報を持たない。
+// つなぎ先への同意が要るときは、中継が URL モードのエリシテーションを求め、Claude Code が onElicitation を呼ぶ。
+// このサーバーは URL を AG-UI のイベント（gekko.connect_required）で画面に渡す。URL はモデルの文脈に入らない。
 //
 // 入出力は AG-UI: POST /invocations に RunAgentInput を受け取り、text/event-stream でイベントを返す。
 // AG-UI への変換は公式の @ag-ui/claude-agent-sdk（ClaudeAgentAdapter）に任せる。
@@ -27,17 +29,12 @@ const PORT = 8080;
 const SUBSCRIPTION_PROVIDER = process.env.SUBSCRIPTION_PROVIDER ?? 'claude-subscription';
 const MODEL = process.env.CLAUDE_MODEL; // 未指定なら Claude Code の既定
 const MAX_TURNS = Number(process.env.MAX_TURNS ?? '6');
-const CONNECTOR_GATEWAY_URL = process.env.CONNECTOR_GATEWAY_URL ?? '';
+const TOOLS_GATEWAY_URL = process.env.TOOLS_GATEWAY_URL ?? '';
 const agentcore = new BedrockAgentCoreClient({ region: process.env.AWS_REGION });
 
-// つなぎ先: MCP サーバーの名前（Claude Code から見える名前）と、Gateway のターゲットの名前
-const CONNECTORS = [
-  { name: 'aws', target: 'aws-mcp' },
-  { name: 'github', target: 'github-mcp' },
-];
-// AWS MCP Server のツールのうち、使わせるもの（読み取りと文書の参照）。presigned URL の発行は使わせない。
-const AWS_MCP_TOOLS = ['run_script', 'get_tasks', 'list_regions', 'get_regional_availability', 'search_documentation', 'read_documentation', 'retrieve_skill']
-  .map((t) => `mcp__aws__aws___${t}`);
+// ツール用 Gateway の、Claude Code から見える MCP サーバーの名前。ツールの名前は mcp__tools__<ターゲット>___<ツール> になる。
+// どのツールを使わせるかは、つなぎ先の中継が決める（AWS は読み取りと文書の参照だけ）。
+const TOOLS_SERVER = 'tools';
 
 function header(req: http.IncomingMessage, name: string): string | undefined {
   const v = req.headers[name.toLowerCase()];
@@ -57,18 +54,17 @@ async function subscriptionToken(workloadToken: string): Promise<string> {
   return r.apiKey;
 }
 
-// つなぎ先の Runtime のセッション ID（つなぎ先ごと、会話ごと）
-const connectorSession = (target: string, sessionId: string) => `${target}-${sessionId}`.slice(0, 200);
-
 type Proxy = Awaited<ReturnType<typeof startGatewayProxy>>;
 
 // Runtime のセッション（microVM）は会話のスレッド1つに対応する。統合のインスタンスもセッションに1つだけ作る。
 // 最初に来たユーザーに結びつけ、別のユーザーの JWT では使わせない。
-type Context = { sub: string; adapter: ClaudeAgentAdapter; proxies: Proxy[] };
+type Context = { sub: string; adapter: ClaudeAgentAdapter; proxy?: Proxy };
 let context: Promise<Context> | undefined;
 let running = 0;
+// 実行中の応答にイベントを足す（onElicitation から使う）。実行のたびに差し替える。
+let emit: ((e: BaseEvent) => void) | undefined;
 
-async function createContext(sub: string, workloadToken: string, sessionId: string): Promise<Context> {
+async function createContext(sub: string, workloadToken: string, sessionId: string, bearer: string): Promise<Context> {
   const safe = sessionId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 80);
   const home = path.join(os.homedir(), 'sessions', safe);
   fs.mkdirSync(path.join(home, 'work'), { recursive: true });
@@ -78,11 +74,10 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
   process.env.CLAUDE_CONFIG_DIR = configDir;
 
   const token = await subscriptionToken(workloadToken);
-  const proxies = CONNECTOR_GATEWAY_URL
-    ? await Promise.all(CONNECTORS.map((c) => startGatewayProxy(c.target, CONNECTOR_GATEWAY_URL, connectorSession(c.target, sessionId))))
-    : [];
-  const mcpServers = Object.fromEntries(CONNECTORS.map((c, i) => [c.name, proxies[i]]).filter(([, p]) => p)
-    .map(([name, p]) => [name, { type: 'http' as const, url: (p as Proxy).url }]));
+  const proxy = TOOLS_GATEWAY_URL ? await startGatewayProxy(TOOLS_GATEWAY_URL) : undefined;
+  // Claude Code が接続を始める前に、JWT を入れておく
+  proxy?.setBearer(bearer);
+  const mcpServers: Record<string, { type: 'http'; url: string }> = proxy ? { [TOOLS_SERVER]: { type: 'http', url: proxy.url } } : {};
 
   const adapter = new ClaudeAgentAdapter({
     agentId: 'gekko-agent',
@@ -93,8 +88,15 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
     ...(MODEL ? { model: MODEL } : {}),
     mcpServers,
     strictMcpConfig: true,
-    allowedTools: proxies.length ? [...AWS_MCP_TOOLS, 'mcp__github'] : [],
-    disallowedTools: ['mcp__aws__aws___get_presigned_url'],
+    allowedTools: proxy ? [`mcp__${TOOLS_SERVER}`] : [],
+    // つなぎ先への同意（URL モードのエリシテーション）。URL は画面にだけ渡し、モデルには渡さない。
+    // 同意は利用者が画面で行うので、この実行では待たずに cancel を返す（同意のあと、利用者がもう一度頼めば使える）。
+    onElicitation: async (request) => {
+      const url = request.mode === 'url' && request.url?.startsWith('https://') ? request.url : undefined;
+      console.log(JSON.stringify({ event: 'elicitation', sub, server: request.serverName, mode: request.mode ?? 'form', hasUrl: !!url }));
+      if (url) emit?.({ type: EventType.CUSTOM, name: 'gekko.connect_required', value: { message: request.message, url } } as BaseEvent);
+      return { action: 'cancel' };
+    },
     // env は子プロセスの環境を丸ごと置き換える。AWS の認証情報やユーザーの JWT は渡さない。
     env: {
       PATH: process.env.PATH,
@@ -109,21 +111,7 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
       if (!/sk-ant-|authorization/i.test(line)) console.error(`[claude] ${line.trimEnd()}`);
     },
   });
-  return { sub, adapter, proxies };
-}
-
-// つなぎ先の状態を、Gateway 経由で問い合わせる（独自のメソッド gekko/status）
-async function connectorStatuses(bearer: string, sessionId: string, proxies?: Proxy[]) {
-  const list = proxies ?? await Promise.all(CONNECTORS.map((c) => startGatewayProxy(c.target, CONNECTOR_GATEWAY_URL, connectorSession(c.target, sessionId))));
-  try {
-    return await Promise.all(list.map(async (p) => {
-      p.setBearer(bearer);
-      try { return (await p.status()) ?? { provider: p.target, status: 'error' }; }
-      catch (e) { return { provider: p.target, status: 'error', reasons: [(e as Error).message] }; }
-    }));
-  } finally {
-    if (!proxies) await Promise.all(list.map((p) => p.close()));
-  }
+  return { sub, adapter, proxy };
 }
 
 async function handleInvocation(req: http.IncomingMessage, res: http.ServerResponse, raw: string) {
@@ -137,33 +125,17 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
 
   let input: RunAgentInput;
   try { input = JSON.parse(raw) as RunAgentInput; } catch { return sendJson(res, 400, { error: 'invalid json' }); }
-  if (!input.threadId || !input.runId || !Array.isArray(input.messages)) return sendJson(res, 400, { error: 'RunAgentInput is required' });
+  if (!input.threadId || !input.runId || !Array.isArray(input.messages) || input.messages.length === 0) return sendJson(res, 400, { error: 'RunAgentInput is required' });
   // クライアントに実行の設定（resume、model、maxTurns など）を書き換えさせない
   input = { ...input, forwardedProps: {} };
   const encoder = new EventEncoder({ accept: header(req, 'Accept') });
 
-  // メッセージが空の実行は「状態の確認」として扱う。Claude を呼ばず、つなぎ先の状態だけを返して終わる。
-  if (input.messages.length === 0) {
-    res.writeHead(200, { 'Content-Type': encoder.getContentType(), 'Cache-Control': 'no-cache' });
-    res.write(encoder.encode({ type: EventType.RUN_STARTED, threadId: input.threadId, runId: input.runId } as BaseEvent));
-    if (CONNECTOR_GATEWAY_URL) {
-      for (const s of await connectorStatuses(bearer, sessionId)) {
-        console.log(JSON.stringify({ event: 'connection', sub, provider: s.provider, status: s.status, statusOnly: true }));
-        res.write(encoder.encode({ type: EventType.CUSTOM, name: 'gekko.connection', value: s } as BaseEvent));
-      }
-    }
-    res.write(encoder.encode({ type: EventType.RUN_FINISHED, threadId: input.threadId, runId: input.runId } as BaseEvent));
-    res.end();
-    return;
-  }
-
-  if (!context) context = createContext(sub, workloadToken, sessionId).catch((e) => { context = undefined; throw e; });
+  if (!context) context = createContext(sub, workloadToken, sessionId, bearer).catch((e) => { context = undefined; throw e; });
   const ctx = await context;
   if (ctx.sub !== sub) return sendJson(res, 403, { error: 'this session belongs to another user' });
-  // ユーザーの JWT は実行のたびに新しいものに差し替え、つなぎ先の状態を確かめる
-  for (const p of ctx.proxies) p.trace.length = 0;
-  const connections = ctx.proxies.length ? await connectorStatuses(bearer, sessionId, ctx.proxies) : [];
-  for (const s of connections) console.log(JSON.stringify({ event: 'connection', sub, provider: s.provider, status: s.status }));
+  // ユーザーの JWT は実行のたびに新しいものに差し替える
+  ctx.proxy?.setBearer(bearer);
+  if (ctx.proxy) ctx.proxy.trace.length = 0;
 
   res.writeHead(200, { 'Content-Type': encoder.getContentType(), 'Cache-Control': 'no-cache' });
   const started = Date.now();
@@ -171,6 +143,7 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
   const tools: string[] = [];
   let firstTextMs: number | undefined;
   running++;
+  emit = (e) => { if (!res.writableEnded) res.write(encoder.encode(e)); };
   try {
     await new Promise<void>((resolve) => {
       const sub$ = ctx.adapter.run(input).subscribe({
@@ -179,10 +152,6 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
           if (e.type === EventType.TEXT_MESSAGE_CONTENT && firstTextMs === undefined) firstTextMs = Date.now() - started;
           if (e.type === EventType.TOOL_CALL_START) tools.push((e as BaseEvent & { toolCallName?: string }).toolCallName ?? '?');
           res.write(encoder.encode(e));
-          // 接続の状態は、RUN_STARTED の直後に画面へ送る（AG-UI では最初のイベントが RUN_STARTED でなければならない）
-          if (e.type === EventType.RUN_STARTED) {
-            for (const c of connections) res.write(encoder.encode({ type: EventType.CUSTOM, name: 'gekko.connection', value: c } as BaseEvent));
-          }
         },
         error: (err: Error) => {
           res.write(encoder.encode({ type: EventType.RUN_ERROR, message: err.message } as BaseEvent));
@@ -194,11 +163,12 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
     });
   } finally {
     running--;
+    emit = undefined;
     res.end();
     console.log(JSON.stringify({
       event: 'run', sub, sessionId, threadId: input.threadId, runId: input.runId,
       elapsedMs: Date.now() - started, firstTextMs, counts, tools,
-      gatewayTrace: Object.fromEntries(ctx.proxies.map((p) => [p.target, p.trace])),
+      gatewayTrace: ctx.proxy?.trace,
     }));
   }
 }

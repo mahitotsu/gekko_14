@@ -1,58 +1,72 @@
-// つなぎ先への中継（connector）の共通の土台。AgentCore Runtime（HTTP プロトコル）で動き、Gateway の背後に置く。
+// つなぎ先への中継（connector）の共通の土台。AgentCore Runtime（MCP プロトコル）で動き、ツール用の Gateway の MCP ターゲットになる。
 //
-//   エージェント ─ユーザーの JWT─▶ Gateway ─JWT_PASSTHROUGH─▶ この中継 ─認証を付けて─▶ つなぎ先の MCP サーバー
+//   エージェント ─利用者の JWT─▶ ツール用 Gateway ─トークン交換（sub = 利用者、aud = この中継）─▶ この中継 ─認証を付けて─▶ つなぎ先の MCP サーバー
 //
-// - POST /invocations で MCP の JSON-RPC（1件ずつ）を受け、上流（つなぎ先の MCP サーバー）へ認証を付けて送り、応答を返す。
+// - POST /mcp で MCP の JSON-RPC（1件ずつ）を受ける。initialize には自分で答え、上流（つなぎ先の MCP サーバー）とのセッションは、
+//   上流に送るものが来たときに作る。上流とのセッション（Mcp-Session-Id）は、このプロセスのメモリで持つ。
+//   Runtime は Mcp-Session-Id ごとにセッション（microVM）を分け、Gateway は自分のセッションごとに、この中継とのセッションを持つ。
 // - 認証の付け方（AWS は B5 + SigV4、GitHub は 3LO + 照合 + Bearer）は、つなぎ先ごとの部分（Connector）が決める。
-// - 上流とのセッション（Mcp-Session-Id）は、このプロセスのメモリで持つ。Runtime のセッション1つが、エージェントの会話1つに
-//   対応するので、エージェントの側にはセッションのない MCP サーバーとして見せる（ヘッダーが Gateway と Runtime を通るかに頼らない）。
-// - 使えないとき（未接続、照合に通らない、認証情報を作れない）は、ツールのない MCP サーバーとして答える。
-// - 独自のメソッド gekko/status で、接続の状態を返す。
-// - 記録には、ユーザー（sub）、つなぎ先、JSON-RPC のメソッドとツールの名前、上流の状態コード、時間だけを残す。
+// - 使えないとき:
+//   - 利用者が他社サービスで同意すれば使える（未接続、照合に通らない）→ tools/call に URL モードのエリシテーションを求めるエラー
+//     （URLElicitationRequiredError、-32042）を返す。URL は利用者に見せるもので、モデルには渡らない（MCP 2025-11-25）。
+//   - それ以外（認証情報を作れない）→ tools/call にツールのエラー（isError）を返す。
+//   - tools/list には、つなぎ先ごとの写し（fallbackTools）を返す。ツールが見えないと呼ばれず、同意を求める機会がないため。
+// - 記録には、利用者（sub）、つなぎ先、JSON-RPC のメソッドとツールの名前、上流の状態コード、時間だけを残す。
 import http from 'node:http';
+import crypto from 'node:crypto';
 
 export type ConnectionEvent = {
   provider: string;
   status: 'connected' | 'not_connected' | 'rejected' | 'error';
-  grantedBy?: 'operator' | 'user';
-  access?: string;
+  login?: string;
   authorizationUrl?: string;
   reasons?: string[];
-  login?: string;
 };
 
-// 1件のリクエストの文脈。Runtime が、検証済みの JWT と workload access token を渡す。
+// 1件のリクエストの文脈。Runtime が、検証済みの JWT（Gateway が交換したもの）と workload access token を渡す。
 export type CallContext = {
   sub: string;
   email?: string;
   emailVerified?: boolean;
+  bearer: string;
   workloadToken: string;
   sessionId: string;
 };
 
-// 上流へのリクエストに付けるもの。undefined なら上流に送らない（ツールのない MCP サーバーとして答える）。
+// 上流へのリクエストに付けるもの。undefined なら上流に送らない。
 export type Upstream = { url: URL; headers: (body: string, extra: Record<string, string>) => Promise<Record<string, string>> };
+
+export type McpTool = { name: string; [k: string]: unknown };
 
 export type Connector = {
   name: string;
   // 接続の状態を確かめる（照合を含む）。使えるときだけ upstream を返す。
   resolve: (ctx: CallContext) => Promise<{ event: ConnectionEvent; upstream?: Upstream }>;
+  // 使えないときに tools/list で返す一覧（上流の一覧の写し）
+  fallbackTools?: McpTool[];
+  // 使わせるツールの名前（指定したときは、これ以外を一覧から外し、呼び出しも断る）
+  allowTools?: string[];
+  // 同意を求めるときの、利用者向けの文
+  consentMessage?: (event: ConnectionEvent) => string;
 };
 
+const PROTOCOL_VERSION = '2025-11-25';
 const claimsOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>;
 function header(req: http.IncomingMessage, name: string): string | undefined {
   const v = req.headers[name.toLowerCase()];
   return Array.isArray(v) ? v[0] : v;
 }
-function rpcName(msg: { method?: string; params?: { name?: string } }): string {
+type Rpc = { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; [k: string]: unknown } };
+function rpcName(msg: Rpc): string {
   return msg.method === 'tools/call' ? `tools/call:${msg.params?.name}` : String(msg.method ?? '(response)');
 }
 
 export function startConnector(connector: Connector) {
-  let owner: string | undefined;           // このプロセス（Runtime のセッション）を使うユーザー
+  let owner: string | undefined;           // このプロセス（Runtime のセッション）を使う利用者
   let upstreamSession: string | undefined; // 上流の Mcp-Session-Id
-  let initializeParams: unknown;           // 上流のセッションを作り直すときに使う
+  let initializeParams: unknown;           // 上流のセッションを作るときに使う（エージェントの initialize の内容）
   let running = 0;
+  const allowed = connector.allowTools ? new Set(connector.allowTools) : undefined;
 
   async function send(up: Upstream, body: string): Promise<Response> {
     const extra: Record<string, string> = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
@@ -61,72 +75,102 @@ export function startConnector(connector: Connector) {
   }
 
   // 上流とのセッションを作る（initialize と initialized の通知）
-  async function openSession(up: Upstream, id: unknown, params: unknown): Promise<Response> {
+  async function openSession(up: Upstream) {
     upstreamSession = undefined;
-    const res = await send(up, JSON.stringify({ jsonrpc: '2.0', id, method: 'initialize', params }));
+    const res = await send(up, JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'initialize', params: initializeParams ?? defaultInit() }));
     upstreamSession = res.headers.get('mcp-session-id') ?? undefined;
-    if (res.ok) {
-      const note = await send(up, JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }));
-      await note.body?.cancel();
+    await res.body?.cancel();
+    if (!res.ok) throw new Error(`upstream initialize returned ${res.status}`);
+    await (await send(up, JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }))).body?.cancel();
+  }
+
+  // 上流へ送る。セッションがなければ作り、切れていたら作り直して1回だけやり直す。
+  async function forward(up: Upstream, raw: string): Promise<Response> {
+    if (!upstreamSession) await openSession(up);
+    let res = await send(up, raw);
+    if (res.status === 404 || res.status === 400) {
+      await res.body?.cancel();
+      await openSession(up);
+      res = await send(up, raw);
     }
     return res;
   }
 
   async function handle(req: http.IncomingMessage, res: http.ServerResponse, raw: string) {
     const started = Date.now();
+    let msg: Rpc;
+    try { msg = JSON.parse(raw); } catch { return json(res, 400, { error: 'invalid json' }); }
+    // Runtime のヘルスチェックは、認証なしの MCP の ping を POST /mcp に送る。2xx を返さないと、Runtime が起動しない。
+    if (msg.method === 'ping') return json(res, 200, { jsonrpc: '2.0', id: msg.id, result: {} });
     const bearer = (header(req, 'Authorization') ?? '').replace(/^Bearer /, '');
-    const claims = bearer ? claimsOf(bearer) : {}; // Runtime の authorizer で検証済み
+    const claims = bearer ? claimsOf(bearer) : {}; // Runtime の authorizer で検証済み（aud がこの中継のもの）
     const workloadToken = header(req, 'WorkloadAccessToken');
     const sub = String(claims.sub ?? '');
     if (!sub || !workloadToken) return json(res, 401, { error: 'user not identified' });
     owner ??= sub;
     if (owner !== sub) return json(res, 403, { error: 'this session belongs to another user' });
+
+    const log = (extra: Record<string, unknown>) => console.log(JSON.stringify({ event: 'mcp', connector: connector.name, sub, rpc: rpcName(msg), ms: Date.now() - started, ...extra }));
+    const reply = (body: Record<string, unknown>, headers: Record<string, string> = {}) => json(res, 200, { jsonrpc: '2.0', id: msg.id, ...body }, headers);
+
+    // 通知は上流に送らない（上流の initialized はセッションを作るときに送る）
+    if (msg.id === undefined) { log({ status: 'skipped' }); res.writeHead(202).end(); return; }
+
+    // 上流に問い合わせずに答えるもの
+    if (msg.method === 'initialize') {
+      initializeParams = { ...(msg.params ?? {}), protocolVersion: PROTOCOL_VERSION };
+      log({});
+      return reply({ result: {
+        protocolVersion: PROTOCOL_VERSION,
+        capabilities: { tools: { listChanged: false } },
+        serverInfo: { name: `gekko-connector-${connector.name}`, version: '1' },
+      } }, header(req, 'mcp-session-id') ? {} : { 'mcp-session-id': crypto.randomUUID() });
+    }
+    if (msg.method === 'prompts/list') return reply({ result: { prompts: [] } });
+    if (msg.method === 'resources/list') return reply({ result: { resources: [] } });
+    if (msg.method === 'resources/templates/list') return reply({ result: { resourceTemplates: [] } });
+    if (msg.method !== 'tools/list' && msg.method !== 'tools/call') return reply({ error: { code: -32601, message: 'method not found' } });
+    if (msg.method === 'tools/call' && allowed && !allowed.has(String(msg.params?.name))) {
+      log({ status: 'denied' });
+      return reply({ error: { code: -32602, message: `tool not allowed: ${msg.params?.name}` } });
+    }
+
     const ctx: CallContext = {
       sub,
       email: typeof claims.email === 'string' ? claims.email : undefined,
       emailVerified: claims.email_verified === true,
+      bearer,
       workloadToken,
-      sessionId: header(req, 'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id') ?? 'default',
+      sessionId: header(req, 'mcp-session-id') ?? 'default',
     };
-
-    let msg: { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string } };
-    try { msg = JSON.parse(raw); } catch { return json(res, 400, { error: 'invalid json' }); }
-    const log = (extra: Record<string, unknown>) => console.log(JSON.stringify({ event: 'mcp', connector: connector.name, sub, rpc: rpcName(msg), ms: Date.now() - started, ...extra }));
-
     const { event, upstream } = await connector.resolve(ctx);
 
-    // 独自のメソッド: 接続の状態
-    if (msg.method === 'gekko/status') {
-      log({ status: event.status, reasons: event.reasons });
-      return json(res, 200, { jsonrpc: '2.0', id: msg.id, result: event });
-    }
-
-    // 使えないときは、ツールのない MCP サーバーとして答える
     if (!upstream) {
       log({ status: event.status, upstream: 'none' });
-      return answerEmpty(msg, res, connector.name);
+      if (msg.method === 'tools/list') return reply({ result: { tools: connector.fallbackTools ?? [] } });
+      if (event.authorizationUrl?.startsWith('https://')) {
+        return reply({ error: {
+          code: -32042,
+          message: 'This request requires more information.',
+          data: { elicitations: [{
+            mode: 'url',
+            elicitationId: crypto.randomUUID(),
+            url: event.authorizationUrl,
+            message: connector.consentMessage?.(event) ?? `${connector.name} への接続が必要です`,
+          }] },
+        } });
+      }
+      return reply({ result: { isError: true, content: [{ type: 'text', text: `${connector.name} を使えません: ${(event.reasons ?? [event.status]).join('、')}` }] } });
     }
 
-    // initialize は上流のセッションを作る。応答から Mcp-Session-Id は外して返す（エージェントにはセッションのない形に見せる）
-    let up: Response;
-    if (msg.method === 'initialize') {
-      initializeParams = msg.params;
-      up = await openSession(upstream, msg.id, msg.params);
-    } else if (msg.id === undefined) {
-      // 通知は、上流のセッションを作るときに送り済み。ほかの通知だけを転送する。
-      if (msg.method === 'notifications/initialized') { log({ status: 'skipped' }); res.writeHead(202).end(); return; }
-      up = await send(upstream, raw);
-    } else {
-      if (!upstreamSession) await (await openSession(upstream, 0, initializeParams ?? defaultInit())).body?.cancel();
-      up = await send(upstream, raw);
-      // 上流のセッションが切れていたら、作り直して1回だけやり直す
-      if (up.status === 404 || up.status === 400) {
-        await up.body?.cancel();
-        await (await openSession(upstream, 0, initializeParams ?? defaultInit())).body?.cancel();
-        up = await send(upstream, raw);
-      }
-    }
+    const up = await forward(upstream, raw);
     log({ status: event.status, upstreamStatus: up.status });
+    if (msg.method === 'tools/list' && allowed && up.ok) {
+      // 使わせないツールを一覧から外す（応答が SSE でも JSON でも、最後の JSON-RPC の応答を読む）
+      const body = lastJsonRpc(await up.text());
+      const tools = ((body?.result as { tools?: McpTool[] } | undefined)?.tools ?? []).filter((t) => allowed.has(t.name));
+      return reply({ result: { ...(body?.result as object ?? {}), tools } });
+    }
     res.writeHead(up.status, { 'content-type': up.headers.get('content-type') ?? 'application/json' });
     if (up.body) for await (const c of up.body) res.write(c);
     res.end();
@@ -134,7 +178,9 @@ export function startConnector(connector: Connector) {
 
   const server = http.createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/ping') return json(res, 200, { status: running > 0 ? 'HealthyBusy' : 'Healthy' });
-    if (req.method === 'POST' && req.url?.startsWith('/invocations')) {
+    if (req.url?.startsWith('/mcp')) {
+      if (req.method === 'DELETE') { res.writeHead(200).end(); return; } // セッションの終了。上流のセッションはプロセスとともに消える
+      if (req.method !== 'POST') { res.writeHead(405).end(); return; }  // サーバーからの通知の購読（GET）は使わない
       let raw = '';
       req.on('data', (c) => { raw += c; });
       req.on('end', () => {
@@ -151,23 +197,25 @@ export function startConnector(connector: Connector) {
     }
     res.writeHead(404).end();
   });
-  server.listen(8080, '0.0.0.0', () => console.log(`connector ${connector.name} listening on 8080`));
+  server.listen(8000, '0.0.0.0', () => console.log(`connector ${connector.name} listening on 8000`));
 }
 
 function defaultInit() {
-  return { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'gekko-connector', version: '0' } };
+  return { protocolVersion: PROTOCOL_VERSION, capabilities: {}, clientInfo: { name: 'gekko-connector', version: '1' } };
 }
 
-function json(res: http.ServerResponse, status: number, body: unknown) {
-  res.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+// 応答の本文（JSON か SSE）から、最後の JSON-RPC のメッセージを取り出す
+function lastJsonRpc(text: string): Record<string, unknown> | undefined {
+  const t = text.trim();
+  if (t.startsWith('{')) { try { return JSON.parse(t); } catch { return undefined; } }
+  let last: Record<string, unknown> | undefined;
+  for (const line of t.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    try { last = JSON.parse(line.slice(5)); } catch { /* 読めない行は飛ばす */ }
+  }
+  return last;
 }
 
-// 上流に送らないときの、ツールのない MCP サーバーとしての最小の応答
-function answerEmpty(msg: { id?: unknown; method?: string }, res: http.ServerResponse, name: string) {
-  if (msg.id === undefined) { res.writeHead(202).end(); return; } // 通知
-  const result = msg.method === 'initialize'
-    ? { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: false } }, serverInfo: { name: `${name}-not-connected`, version: '0' } }
-    : msg.method === 'tools/list' ? { tools: [] }
-    : undefined;
-  json(res, 200, result ? { jsonrpc: '2.0', id: msg.id, result } : { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'not connected' } });
+function json(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
+  res.writeHead(status, { 'content-type': 'application/json', ...headers }).end(JSON.stringify(body));
 }

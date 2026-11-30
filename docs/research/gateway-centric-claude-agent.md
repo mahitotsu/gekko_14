@@ -1,18 +1,18 @@
-# 入口は AgentCore Gateway を通し、推論と AWS のツールは直接つなぐ
+# 入口とツールは AgentCore Gateway を通し、推論だけを直接つなぐ
 
-AgentCore の上で、Claude Agent SDK のエージェントを Web アプリから使う構成を、実機で組んで確かめた（段階1）。ユーザーは Cognito でログインし、エージェントは、そのユーザー自身の claude.ai のサブスクリプションで動く。
+AgentCore の上で、Claude Agent SDK のエージェントを Web アプリから使う構成を、実機で組んで確かめた（段階1と、段階3の GitHub との接続）。ユーザーは Cognito でログインし、エージェントは、そのユーザー自身の claude.ai のサブスクリプションで動く。
 
 **この文書の読み手:** AgentCore で複数ユーザー向けの AI エージェントを作るエンジニアとアーキテクト。IAM、Cognito、OAuth 2.0 の基本は知っているが、このリポジトリの検証は見ていない人。用語は [1-1](#1-1-用語) で定義する。
 
 ## 要旨
 - **調べたこと:** 次の3つの区間で、AgentCore Gateway を通すか、通さないかを、実機で比べた。
   - 入口（Web アプリ → エージェント）
-  - ツール（エージェント → AWS MCP Server）
+  - ツール（エージェント → AWS MCP Server、GitHub の MCP サーバー）
   - 推論（Claude Code → Anthropic）
-- **入口は Gateway を通す。** 遅れは見られなかった。ユーザーごとのレート制限が、エージェントの手前で効く。トレースにユーザーの識別子（`sub`）が残る（[2-1](#2-1-入口は-gateway-を通す遅れは見えずユーザーごとの統制が手前で効く)）。
-- **AWS のツールと、サブスクリプションの推論は、直接つなぐ。** Gateway を通すと、ユーザーの身元が CloudTrail から消えるか、呼び出しが失敗する。推論は、そもそも通せない（[2-2](#2-2-aws-のツールは直接呼ぶgateway-を通すとユーザーの身元が消える)、[2-3](#2-3-サブスクリプションの推論は-gateway-を通せない)）。
-- **Cognito ユーザーと AWS のロールセッションは、AgentCore Identity のトークン交換で結ぶ。** ただし、Identity と Cognito の間に、ラベルを付け直す小さな中継が要る（[2-4](#2-4-cognito-ユーザーと-aws-のロールセッションはidentity-のトークン交換で結ぶ)）。
-- **信頼できる範囲:** 利用者が自分1人の構成でだけ確かめた。複数ユーザー、Bedrock での推論、外部の SaaS との接続は、まだ確かめていない（[4-2](#4-2-信頼できる範囲)）。
+- **入口は Gateway を通す。** 遅くならなかった。ユーザーごとのレート制限が、エージェントの手前で効く。トレースにユーザーの識別子（`sub`）が残る（[2-1](#2-1-入口は-gateway-を通す遅くならずユーザーごとの統制が手前で効く)）。
+- **ツールは、ツール用 Gateway（MCP）の先に置いた中継で呼ぶ。** Gateway がユーザーのトークンを中継ごとに交換し、中継がユーザー専用の認証を付ける。CloudTrail には、ユーザーの身元が残る。エージェント用の Gateway とは分ける（[2-2](#2-2-ツールはツール用-gateway-の先に置いた中継で呼ぶユーザーの身元はトークン交換で運ぶ)、[2-3](#2-3-gateway-はエージェント用とツール用に分ける)）。
+- **サブスクリプションの推論は、直接つなぐ。** Gateway を通せない（[2-4](#2-4-サブスクリプションの推論は-gateway-を通せない)）。
+- **信頼できる範囲:** 利用者が自分1人の構成でだけ確かめた。複数ユーザーと Bedrock での推論は、まだ確かめていない（[4-2](#4-2-信頼できる範囲)）。
 
 ## 1. すべての通信を Gateway に通すと、統制と可観測性を1か所に集められると考えた
 不特定多数にエージェントを公開するときは、誰が、いつ、何を使ったかを1か所で制御し、記録したい。そのため、すべての通信を AgentCore Gateway に通すことを原則にした。通さない方がよい区間があるなら、その根拠を実機で得ることにした。
@@ -22,19 +22,22 @@ AgentCore の上で、Claude Agent SDK のエージェントを Web アプリか
 ### 1-1. 用語
 | 用語 | 意味 |
 |---|---|
-| 区間①②③ | ①入口（Web アプリ → エージェント）、②ツール（エージェント → AWS MCP Server）、③推論（Claude Code → Anthropic） |
+| 区間①②③ | ①入口（Web アプリ → エージェント）、②ツール（エージェント → つなぎ先の MCP サーバー）、③推論（Claude Code → Anthropic） |
+| 中継（connector） | つなぎ先ごとに、ユーザー専用の認証を付けて MCP の要求を送る、AgentCore Runtime 上のサーバー |
+| B5 の変換役 | Identity と Cognito の間に置いた Lambda。トークンの種類のラベルを付け直す（[2-5](#2-5-cognito-ユーザーと-aws-のロールセッションはidentity-のトークン交換で結ぶ)） |
+| HTTP ターゲット、MCP ターゲット | Gateway のターゲットの種類。HTTP は要求をそのまま1つの宛先へ送る。MCP は複数の MCP サーバーのツールを1つにまとめる |
 | setup-token | `claude setup-token` で発行する、claude.ai のサブスクリプションの長期トークン |
 | OBO | On-Behalf-Of。RFC 8693 のトークン交換で、ユーザーに代わってエージェントがトークンを得ること |
-| B5 | Cognito ユーザーとロールセッションを結ぶ5つの方式のうち、採用した方式（[2-4](#2-4-cognito-ユーザーと-aws-のロールセッションはidentity-のトークン交換で結ぶ)） |
+| B5 | Cognito ユーザーとロールセッションを結ぶ5つの方式のうち、採用した方式（[2-5](#2-5-cognito-ユーザーと-aws-のロールセッションはidentity-のトークン交換で結ぶ)） |
 | BFF | Backend for Frontend。ログインとトークンの保管を引き受ける、Web アプリのサーバー側 |
 | AG-UI | エージェントと画面の間の、イベントを流すプロトコル。SSE で流す |
 
 ## 2. 結論
 構成の全体は次の図のとおり。実線は、Gateway を通す経路と、ブラウザから Gateway までの経路を表す。破線は、Gateway を通さない経路を表す。
 
-![Gateway を通すのは入口だけで、推論と AWS のツールは直接つなぐ](figures/architecture.svg)
+![Gateway はエージェント用とツール用の2つで、推論だけを直接つなぐ](figures/architecture.svg)
 
-### 2-1. 入口は Gateway を通す。遅れは見えず、ユーザーごとの統制が手前で効く
+### 2-1. 入口は Gateway を通す。遅くならず、ユーザーごとの統制が手前で効く
 Web アプリからエージェントへの呼び出しは、Gateway を通しても遅くならなかった。AG-UI の呼び方で、Gateway 経由と直接を交互に呼んだところ、短い応答の中央値は、Gateway 経由が約14秒、直接が約18秒だった。差は Claude の応答時間のばらつきに収まる。トレースで測った Gateway 自身の処理時間は、20ミリ秒未満だった。
 
 ストリーミングと会話の続きも壊れなかった。イベントが10秒近く途切れても SSE は切れず、2回目の発言では前の会話を覚えていた。
@@ -44,40 +47,61 @@ Web アプリからエージェントへの呼び出しは、Gateway を通し�
 - **ログ:** Gateway のログには、どのユーザーの要求かも、状態コードも残らない。429 で止めたリクエストも残らない。
 - **トレース:** スパンに、ユーザー（`jwt.sub`）、レート制限の判定、Gateway の処理時間が残る。ユーザーごとの監査には、トレースを使う。
 
-### 2-2. AWS のツールは直接呼ぶ。Gateway を通すと、ユーザーの身元が消える
-エージェントから AWS MCP Server を直接呼ぶと、AWS の API の呼び出しが、ユーザー専用のロールセッションで行われた。CloudTrail には、ロールセッション、`sourceIdentity` = ユーザーの `sub`、`invokedBy` = `aws-mcp.amazonaws.com` が残った。書き込みは AccessDenied になり、その拒否もユーザーの身元付きで残った。
+### 2-2. ツールは、ツール用 Gateway の先に置いた中継で呼ぶ。ユーザーの身元は、トークン交換で運ぶ
+つなぎ先（AWS MCP Server、GitHub の MCP サーバー）ごとに、認証を付ける中継（connector）を AgentCore Runtime で動かした。中継は、ツール用の Gateway の MCP ターゲットにした。エージェントは、ユーザーの JWT を付けてツール用の Gateway だけを呼ぶ。Gateway は、そのトークンを、`aud` が中継ごとに異なるトークンに交換して、中継に渡す。交換後のトークンは、`sub` がユーザー、`act` がエージェントである。中継は、`aud` が自分のものでないトークンを受け付けない。
 
-Gateway を通す方式は、2つとも使えなかった。
+AWS の中継は、届いたトークンでそのまま `AssumeRoleWithWebIdentity` を呼び、ユーザー専用のロールセッションで AWS MCP Server を呼ぶ。CloudTrail には、`sourceIdentity` = ユーザーの `sub`、`invokedBy` = `aws-mcp.amazonaws.com` が残った。書き込みは AccessDenied になり、その拒否もユーザーの身元付きで残った。GitHub の中継は、Identity の 3LO でユーザーの GitHub のトークンを得る。GitHub のアカウントが Cognito のユーザーと同じ人だと照合してから、そのトークンを使う。
+
+ロールには、AWS 管理ポリシーの `ViewOnlyAccess` だけを付けた。加えて、`aws:ViaAWSMCPService` が true でない呼び出しは、明示的に拒否した。この拒否は、IAM のポリシーシミュレーターで確かめた。使わせるツールは、中継が許可リストで絞る。
+
+退けた案は次のとおり。どちらも、Gateway が AWS MCP Server を直接呼ぶ形である。
 
 | Gateway の外向きの認証 | 結果 |
 |---|---|
 | `CALLER_IAM_CREDENTIALS`（呼び出し元の身元で署名） | ツールの一覧は取れるが、AWS の API を呼ぶツールは 401 になる |
 | `GATEWAY_IAM_ROLE`（Gateway のロールで署名） | 動くが、AWS の API を呼ぶ身元は Gateway の共有のロールになる。ユーザーごとに権限を絞れない |
 
-ユーザー専用のロールセッション（B5）で使うロールには、AWS 管理ポリシーの `ViewOnlyAccess` だけを付けた。加えて、`aws:ViaAWSMCPService` が true でない呼び出しは、明示的に拒否した。この拒否は、IAM のポリシーシミュレーターで確かめた。
+エージェントから AWS MCP Server を直接呼ぶ形でも、ユーザーの身元は残る。ただし、エージェントの出口が Gateway 経由と直接の2系統になり、統制とトレースが分かれる。中継を Gateway の先に置くと、出口が1つになる。代わりに、中継の Runtime の分だけ部品と費用が増える。
 
-### 2-3. サブスクリプションの推論は Gateway を通せない
+### 2-3. Gateway は、エージェント用とツール用に分ける
+エージェントの Runtime は、HTTP ターゲットとして登録する。Gateway はプロトコルを変換せず、AG-UI の SSE をそのまま通す。つなぎ先ごとの中継は、MCP サーバーのターゲットとして登録する。Gateway が各中継のツールを1つの MCP サーバーにまとめ、名前を `<ターゲット>___<ツール>` にそろえる。MCP のセッションと、URL モードのエリシテーション（後述）も、MCP ターゲットでだけ使える。
+
+Runtime の HTTP ターゲットは、MCP の Gateway（`protocolType: MCP`）に置けない。そのため、Gateway は2つになる。
+
+| Gateway | プロトコル | ターゲット | 外向きの認証 |
+|---|---|---|---|
+| エージェント用 | 指定なし | エージェントの Runtime（HTTP） | `JWT_PASSTHROUGH` |
+| ツール用 | MCP | 中継の Runtime（MCP サーバー） | `OAUTH`（トークン交換） |
+
+AWS のドキュメントも、信頼の境界や用途が違うターゲットは、別の Gateway と別の実行ロールに分けるとしている。両方の Gateway に、ユーザーごとのレート制限、ログ、トレースを付けた。
+
+MCP サーバーのターゲットは、受け取った JWT をそのまま渡す方式（`JWT_PASSTHROUGH`）に対応していない。ユーザーの身元を渡せる方式は、トークン交換だけだった。交換には、[2-5](#2-5-cognito-ユーザーと-aws-のロールセッションはidentity-のトークン交換で結ぶ) の B5 の変換役を使った。
+
+つなぎ先への同意が要るのは、GitHub に未接続のときと、照合に通らないときである。このとき中継は、ツールの呼び出しに、URL モードのエリシテーションを求めるエラー（MCP の -32042）を返す。Gateway はこれをそのまま転送する。Claude Code は Agent SDK の `onElicitation` を呼び、エージェントは同意の URL を AG-UI のイベントで画面に渡す。URL は、モデルの文脈に入らない。
+
+### 2-4. サブスクリプションの推論は Gateway を通せない
 Claude Code は、setup-token を `Authorization` ヘッダーに入れて Anthropic を呼ぶ。Gateway はこのヘッダーを、受け付けの認証（ユーザーの JWT）に使う。転送するヘッダーの許可リストにも、`Authorization` は入れられない。インターセプターで差し替える方法は考えられるが、トークンを Gateway の中で扱う仕組みになるので採らなかった。段階2で推論を Bedrock に切り替えるので、最終の形への影響は小さい。
 
-### 2-4. Cognito ユーザーと AWS のロールセッションは、Identity のトークン交換で結ぶ
-採用した B5 の流れは次のとおり。
-1. エージェントが、AgentCore Identity の OBO（`GetResourceOauth2Token`）を呼ぶ。
-2. Identity が、中継を通して、Cognito のトークン交換に、ユーザーのトークンを渡す。
-3. Cognito が、ユーザー（`sub`）とエージェント（`act`）の両方を持つトークンを発行する。
-4. エージェントが、そのトークンで `AssumeRoleWithWebIdentity` を呼び、ロールセッションを得る。
-
+### 2-5. Cognito ユーザーと AWS のロールセッションは、Identity のトークン交換で結ぶ
 5つの方式を、なりすましへの強さで比べた。アプリが自分で `SourceIdentity` を付ける方式（B1）では、別のユーザーの身元を付けて呼び出せた（なりすましが通った）。トークンの署名を STS が確かめる方式（B2〜B5）では、なりすましが拒否された。B2〜B5 のうち、Identity を通り、エージェントの身元も残るのは B4 と B5 だけである。B5 は、トークンの発行と署名を Cognito に任せるので、自前の発行サーバー（B4）と鍵の管理が要らない。
 
-中継の役目は、トークンの種類のラベルを付け直すことだけである。Identity は `subject_token_type` を `jwt` で送るが、Cognito は `access_token` か `id_token` しか受け付けない。中継は、Identity が要求に付ける JWT（STS が署名したもの）で送信元を確かめ、許可したエージェントのロールからの要求だけを Cognito に渡す。共有の secret はどこにも置かない。
+採用した B5 の流れは次のとおり。
+1. ツール用の Gateway が、AgentCore Identity の OBO で、ユーザーのトークンの交換を求める。
+2. Identity が、B5 の変換役を通して、Cognito のトークン交換に、ユーザーのトークンを渡す。
+3. Cognito が、ユーザー（`sub`）とエージェント（`act`）の両方を持つトークンを発行する。
+4. AWS の中継（connector）が、そのトークンで `AssumeRoleWithWebIdentity` を呼び、ロールセッションを得る。
 
-### 2-5. setup-token は Identity の API キーの provider に保管する
+B5 の変換役の役目は、トークンの種類のラベルを付け直すことだけである。Identity は `subject_token_type` を `jwt` で送るが、Cognito は `access_token` か `id_token` しか受け付けない。変換役は、Identity が要求に付ける JWT（STS が署名したもの）で送信元を確かめる。許可したロール（ツール用の Gateway のロール）からの要求だけを、Cognito に渡す。共有の secret はどこにも置かない。
+
+### 2-6. setup-token は Identity の API キーの provider に保管する
 setup-token は、AgentCore Identity の API キーの credential provider に保存する。エージェントは、workload access token で取り出す。実体は、ユーザー自身の AWS アカウントの Secrets Manager のシークレットで、費用はシークレット1つ分だけである。エージェントは、setup-token を Claude Code の子プロセスの環境変数にだけ渡す。ログとレスポンスに出ないことは、CloudWatch Logs を検索して確かめた。
 
-### 2-6. 使い分けの目安
+### 2-7. 使い分けの目安
 | 区間・場面 | 選ぶもの | 理由 |
 |---|---|---|
-| Web アプリ → エージェント | Gateway（`CUSTOM_JWT`、Runtime ターゲット、`JWT_PASSTHROUGH`） | 遅れが見えず、ユーザーごとのレート制限とトレースが得られる |
-| エージェント → AWS のツール | 直接、ユーザーのロールセッション（B5）で SigV4 | Gateway を通すと身元が消えるか、失敗する |
+| Web アプリ → エージェント | エージェント用の Gateway（`CUSTOM_JWT`、HTTP ターゲット、`JWT_PASSTHROUGH`） | 遅くならず、ユーザーごとのレート制限とトレースが得られる |
+| エージェント → ツール | ツール用の Gateway（MCP、MCP ターゲット、トークン交換）と、つなぎ先ごとの中継 | 出口が1つになり、ユーザーの身元も残る |
+| つなぎ先への同意 | URL モードのエリシテーション（-32042） | URL がモデルを通らず、画面に届く |
 | 推論（サブスクリプション） | 直接 | `Authorization` を Gateway で転送できない |
 | エージェントの Runtime のプロトコル | AGUI（.zip のままでよい） | エラーが AG-UI のイベント（`RUN_ERROR`）で返る |
 | ユーザーごとの監査 | Gateway のトレース（`aws/spans`） | Gateway のログには、どのユーザーの要求かが残らない |
@@ -104,6 +128,8 @@ Gateway のログは、Runtime ターゲットについて、開始、実行、�
 | 区間③は、Gateway の推論の経路で通せるかもしれない | `Authorization` を転送できず、通せない | いいえ |
 | 区間①は、Gateway を通しても遅れが小さい | Gateway 自身の処理は20ミリ秒未満だった | はい |
 | AGUI プロトコルの Runtime にはコンテナが要る（AWS のドキュメントによる） | .zip のままで作れた | いいえ |
+| Gateway のトークン交換は、B5 の変換役を通して Cognito とつながる | つながり、交換後のトークンに `sub`、`act`、指定した `aud` が入った | はい |
+| つなぎ先が返した URL モードのエリシテーションは、Gateway を通ってクライアントに届く | そのまま届き、Claude Code が `onElicitation` を呼んだ | はい |
 
 ### 4-2. 信頼できる範囲
 - **測れたこと:**
@@ -115,8 +141,9 @@ Gateway のログは、Runtime ターゲットについて、開始、実行、�
   - Lambda Web Functions の1回のリクエストの上限（900秒）を超える、長い実行。
   - 区間①の速さの細かい差。Claude の応答時間のばらつきが大きく、回によって全体が2倍以上遅かった。
 - **推定:** `CALLER_IAM_CREDENTIALS` の 401 の原因（[3-1](#3-1-gateway-の外向きの認証はaws-mcp-server-の下流までは身元を運ばない)）。
-- **前提:** AWS MCP Server が東京にないので、us-east-1 のエンドポイントを使った。下流の API は東京のリソースに向けた。また、AWS MCP Server は、Gateway の背後では身元を引き継げない。外れたときの影響: 引き継げるようになれば、[2-2](#2-2-aws-のツールは直接呼ぶgateway-を通すとユーザーの身元が消える) の結論は変わる。
-- **前提:** 段階1は、利用者が自分1人であること。他人の setup-token を預かる使い方は、規約の上で成り立たない。外れたときの影響: [2-5](#2-5-setup-token-は-identity-の-api-キーの-provider-に保管する) は使えず、推論を Bedrock に切り替える（段階2）。
+- **前提:** AWS MCP Server が東京にないので、us-east-1 のエンドポイントを使った。下流の API は東京のリソースに向けた。また、AWS MCP Server は、Gateway が直接呼ぶ形では身元を引き継げない。外れたときの影響: 引き継げるようになれば、AWS の中継を省ける（[2-2](#2-2-ツールはツール用-gateway-の先に置いた中継で呼ぶユーザーの身元はトークン交換で運ぶ)）。
+- **前提:** MCP サーバーのターゲットは、JWT のパススルーに対応しない。外れたときの影響: 対応すれば、トークン交換と B5 の変換役を省ける余地がある（[2-3](#2-3-gateway-はエージェント用とツール用に分ける)）。
+- **前提:** 段階1は、利用者が自分1人であること。他人の setup-token を預かる使い方は、規約の上で成り立たない。外れたときの影響: [2-6](#2-6-setup-token-は-identity-の-api-キーの-provider-に保管する) は使えず、推論を Bedrock に切り替える（段階2）。
 
 ## 5. 作るときに気をつけること
 実機で踏んだ落とし穴は次のとおり。どれも、AWS と各パッケージのドキュメントからは読み取れなかった。
@@ -125,12 +152,19 @@ Gateway のログは、Runtime ターゲットについて、開始、実行、�
 - **HTTP プロトコルの Runtime は、エージェントの 400 を 424 に変える。** AGUI プロトコルなら `RUN_ERROR` のイベントで返る。ただし、Gateway が受け付けで弾いたもの（JWT なし、不正な JWT）は、どちらでも Gateway の JSON になる。
 - **トークンはブラウザに渡さない。** BFF がログイン（認可コード + PKCE）を受け持ち、トークンは DynamoDB に置く。ブラウザには、HttpOnly の Cookie でセッション ID だけを渡す。Gateway と Runtime の CORS も要らなくなる。
 - **CloudFormation の参照が輪になりやすい。** BFF のドメイン、Cognito のクライアントのコールバック、Gateway の受け付けのクライアントが、互いに参照し合う。BFF は実行時に、エージェントの URL を SSM のパラメーターから読み、クライアント ID はクライアント名から引く。
-- **Identity の中継は、コールドスタートで間に合わないことがある。** Identity がトークンのエンドポイントの応答を待つ時間は、数秒と見られる（推定）。対策として、中継のメモリを増やし、Cognito のクライアントの secret と JWKS を起動時に読み込んでおく。この secret は中継だけが Cognito から読み、Identity とエージェントは持たない。
+- **MCP プロトコルの Runtime は、認証なしの `ping` でヘルスチェックをする。** MCP サーバーが `ping` に 2xx を返さないと、Runtime が起動しない。利用者を確かめる処理より前に、`ping` に答える。
+- **MCP の Gateway のツールの一覧は、ターゲットごとにページを分けて返る。** 次のページ（`nextCursor`）を読まないと、2つ目以降のターゲットのツールが見えない。
+- **ツールの一覧を利用者ごとに取ると（`listingMode: DYNAMIC`）、一覧の取得が遅い。** Claude Code は接続の直後に、ツール・リソース・プロンプトの一覧を何度も取る。Gateway はそのたびに、すべてのつなぎ先に問い合わせる。ツールしか使わないエージェントでは、リソースとプロンプトの一覧に、エージェントの側で空を返す。
+- **未接続のつなぎ先のツールも、一覧には出す。** 一覧に出ないと呼ばれず、同意を求める機会がない。GitHub の中継は、未接続のときに上流の一覧の写しを返す。
+- **B5 の変換役は、コールドスタートで間に合わないことがある。** Identity がトークンのエンドポイントの応答を待つ時間は、数秒と見られる（推定）。対策として、変換役（Lambda）のメモリを増やし、Cognito のクライアントの secret と JWKS を起動時に読み込んでおく。この secret は変換役だけが Cognito から読み、Identity とエージェントは持たない。
 
 ## A. 詳細
 個別の結果、コマンド、数値は、[事前の調査と実機の結果](notes/01-preliminary-findings.md) にある。主な節は次のとおり。
 - B1〜B5 の比較となりすましの試験: 10〜14節
 - AWS MCP Server と Gateway の外向きの認証: 17節
+- GitHub の照合と同意: 20節
+- 中継を Gateway の背後に移した結果: 21節
+- Gateway の分割、MCP ターゲット、トークン交換、エリシテーション: 22節
 - 区間①の比較、レート制限、ログとトレース: 18節
 - HTTP と AGUI のプロトコルの比較: 19節
 - 片付けと固定費: 15、16節、19節の末尾
@@ -139,6 +173,7 @@ Gateway のログは、Runtime ターゲットについて、開始、実行、�
 - リージョン: ap-northeast-1（AWS MCP Server だけ us-east-1）
 - エージェント: Claude Agent SDK（TypeScript）0.3.306 と `@ag-ui/claude-agent-sdk` 0.0.9
 - エージェントの実行環境: AgentCore Runtime（Node 22 の .zip、AGUI プロトコル）
+- 中継の実行環境: AgentCore Runtime（Node 22 の .zip、MCP プロトコル）。ツール用の Gateway が対応する MCP の版は `2025-11-25` と `2025-06-18`
 - Web アプリ: Lambda Web Functions（Node 24）と DynamoDB（オンデマンド）
 - ログイン: Cognito（Essentials、マネージドログインのバージョン2）
 - 構築: AWS CDK（`infra/lib/probe-stack.ts`）
@@ -154,13 +189,23 @@ Gateway のログは、Runtime ターゲットについて、開始、実行、�
 - [AgentCore Runtime: Deploy AGUI servers](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui.html)
 - [AgentCore Runtime: AGUI protocol contract](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-agui-protocol-contract.html)
 - [Lambda Web Functions](https://docs.aws.amazon.com/lambda/latest/dg/web-functions.html)
+
+次の文書を 2026-11-30 に読んだ。
+- [AgentCore Gateway: Core concepts](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-core-concepts.html)
+- [AgentCore Gateway: AgentCore Runtime targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-http-runtime.html)
+- [AgentCore Gateway: MCP server targets](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-target-MCPservers.html)
+- [AgentCore Gateway: Elicitation](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/gateway-mcp-elicitation.html)
+- [AgentCore Runtime: Deploy MCP servers](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/runtime-mcp.html)
+- [MCP 2025-11-25: Elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation)
 - [Claude Code: Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)
 
 実機の結果の再現に使ったスクリプトは、`bench/` と `scripts/` にある。CSV は `bench/results/` にある。
 
 ## D. 未確認と次の候補
 - **段階2:** 推論を Bedrock の専用ロールセッションに切り替え、ユーザーを複数にする。ユーザーごとの利用量の計測、費用の算出、クォータ（台帳と CUR 2.0）を確かめる。
-- **段階3:** 外部の SaaS（GitHub）を、Identity の 3LO でつなぐ。組織の SSO と同じユーザーであることを照合し、許可したつなぎ先だけを使わせる統制を確かめる。
+- **段階3:** GitHub は、Identity の 3LO と照合でつないだ（[A](#a-詳細) の20〜22節）。本番の組織の SSO（IdP の ID）での照合は、まだ確かめていない。
+- GitHub の中継が同梱するツールの一覧の写しは、上流のツールが変わると古くなる。更新の仕組み（定期の作り直しなど）を決める。
+- ツール用の Gateway を、エージェント以外からも呼べないようにする（受け付けるクライアントを分ける）かを決める。今は、Web アプリのクライアントのトークンを受け付ける。
 - Identity の OBO が `jwt` の種類しか送れない件を、AWS に報告するかを決める。報告して直れば、中継は要らなくなる。
 - 本番では、Web アプリの前に CloudFront と WAF を置くことを検討する。
 - Transaction Search の索引の対象（このアカウントでは100%）と、トレースの費用を見積もる。

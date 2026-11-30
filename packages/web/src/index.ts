@@ -215,37 +215,6 @@ async function agent(req: http.IncomingMessage, res: http.ServerResponse) {
   console.log(JSON.stringify({ event: 'agent', sub: cur.s.sub, status: up.status, threadId, upstreamHeadersMs: firstByteMs, totalMs: Date.now() - started, bytes }));
 }
 
-// 外部のサービスとの接続の状態を返す。エージェントに「メッセージが空の実行」を送り、Claude を呼ばずに状態だけを受け取る。
-async function connections(req: http.IncomingMessage, res: http.ServerResponse) {
-  const cur = await currentSession(req);
-  if (!cur) return json(res, 401, { error: 'login required' });
-  const target = (await loadAgentUrls()).gateway;
-  if (!target) return json(res, 500, { error: 'agent url not configured' });
-  // 状態の確認には、ユーザーごとに決まった Runtime のセッションを使う（会話のセッションとは分ける）
-  const userKey = crypto.createHash('sha256').update(cur.s.sub).digest('hex').slice(0, 16);
-  const threadId = `status-${userKey}`;
-  const up = await fetch(target, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${cur.s.accessToken}`,
-      'Content-Type': 'application/json',
-      Accept: 'text/event-stream',
-      'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': `status-${userKey}-${'0'.repeat(24)}`,
-    },
-    body: JSON.stringify({ threadId, runId: crypto.randomUUID(), messages: [], tools: [], context: [], state: {}, forwardedProps: {} }),
-  });
-  if (!up.ok) return json(res, up.status === 429 ? 429 : 502, { error: `agent returned ${up.status}` });
-  const found: unknown[] = [];
-  for (const line of (await up.text()).split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    try {
-      const e = JSON.parse(line.slice(5));
-      if (e.type === 'CUSTOM' && e.name === 'gekko.connection') found.push(e.value);
-    } catch { /* 読めない行は飛ばす */ }
-  }
-  json(res, 200, { connections: found });
-}
-
 // 3LO の同意のあとの戻り先。Identity が session_id を付けてブラウザをここへ戻す。
 // Cookie のセッションの持ち主のトークンで CompleteResourceTokenAuth を呼ぶ。同意を始めた人と違えば、Identity が拒否する。
 async function connectCallback(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
@@ -313,7 +282,6 @@ const server = http.createServer((req, res) => {
     if (route === 'POST /logout') return logout(req, res);
     if (route === 'GET /api/me') return me(req, res);
     if (route === 'GET /connect/github/callback') return connectCallback(req, res, url);
-    if (route === 'GET /api/connections') return connections(req, res);
     if (route === 'POST /api/agent') return agent(req, res);
     if (req.method === 'GET' && STATIC[url.pathname]) return serveStatic(res, STATIC[url.pathname]!);
     json(res, 404, { error: 'not found' });

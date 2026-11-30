@@ -6,10 +6,10 @@ import crypto from 'node:crypto';
 import { HttpAgent } from '@ag-ui/client';
 import { outputs, readLocal, arg } from '../scripts/lib.mjs';
 
-// via: gateway（Gateway のターゲット agent 経由）/ runtime（Runtime を直接）。Runtime は AGUI プロトコル。
+// via: gateway（エージェント用 Gateway のターゲット agent 経由）/ runtime（Runtime を直接）。Runtime は AGUI プロトコル。
 export function agentUrl(via, o = outputs()) {
   return via === 'gateway'
-    ? `https://${o.GatewayId}.gateway.bedrock-agentcore.ap-northeast-1.amazonaws.com/agent/invocations`
+    ? `https://${o.AgentGatewayId}.gateway.bedrock-agentcore.ap-northeast-1.amazonaws.com/agent/invocations`
     : `https://bedrock-agentcore.ap-northeast-1.amazonaws.com/runtimes/${encodeURIComponent(o.AgentRuntimeArn)}/invocations?qualifier=DEFAULT`;
 }
 
@@ -56,8 +56,8 @@ export async function runOnce({ via, prompt, user = 'me', threadId = crypto.rand
     events: events.length, counts,
     tools: events.filter((e) => e.type === 'TOOL_CALL_START').map((e) => e.tool),
     finished: events.some((e) => e.type === 'RUN_FINISHED'),
-    // 接続の状態（gekko.connection）。同意の URL は長いので、あるかどうかだけを出す。
-    connections: customs.filter((c) => c.name === 'gekko.connection').map(({ value: v }) => ({ ...v, authorizationUrl: v.authorizationUrl ? '(あり)' : undefined })),
+    // つなぎ先への同意の要求（gekko.connect_required）。URL は長いので、あるかどうかだけを出す。
+    connectRequired: customs.filter((c) => c.name === 'gekko.connect_required').map(({ value: v }) => ({ message: v.message, url: v.url ? '(あり)' : undefined })),
     error, text,
     reply: { id: crypto.randomUUID(), role: 'assistant', content: text },
     messages,

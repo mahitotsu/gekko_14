@@ -540,3 +540,67 @@
 - **セッションの結びつけ**: other の画面に出た同意の URL を、me のブラウザで開いて同意した。BFF が me のトークンで完了を呼ぶと、`AccessDeniedException: Invalid or expired session` で拒否された。同意の URL を他人に踏ませてトークンを横取りすることは、成り立たない。
 - **メールアドレスが合わない場合**: other が GitHub（`mahitotsu`）で同意すると、同意自体は完了した。そのあと照合で、`rejected`（「GitHub の確認済みのメールアドレスに、ログインしたユーザーのメールアドレスがない」）になり、GitHub のツールは渡らなかった。
   - 拒否した時点で、`forceAuthentication: true` の呼び出しによって、other の保管庫のトークンが消えた。次の確認では `not_connected` になった（中継の記録で確かめた）。
+
+## 22. Gateway をエージェント用とツール用に分け、つなぎ先を MCP ターゲットにする（実機、2026-11-30）
+
+### 理由
+- 21節の形では、1つの Gateway（`gekko-probe`）に、エージェントと、つなぎ先ごとの中継2つの計3つを、どれも Runtime の HTTP ターゲット（`http.agentcoreRuntime`、`JWT_PASSTHROUGH`）として置いていた。
+- AWS のドキュメント（2026-11-30 に読んだ）の記述は次のとおり。
+  - HTTP ターゲットは、集約、プロトコルの変換、能力の同期、セマンティック検索をしない。パスで1つずつ呼ぶ（gateway-core-concepts）。
+  - MCP サーバーは MCP ターゲット（`mcp.mcpServer`）にすると、Gateway が1つの MCP サーバーとしてツールをまとめる。ツールの名前は `<ターゲット>___<ツール>` になる。
+  - Runtime のターゲットは、`protocolType: MCP` の Gateway には置けない（gateway-target-http-runtime）。
+  - 信頼の境界や用途が違うターゲットは、別の Gateway と別の実行ロールに分ける（gateway-outbound-auth）。
+- エージェントは HTTP ターゲットのままでよい。つなぎ先ごとの中継を MCP ターゲットにし、Gateway を2つに分けた。
+
+### 構成
+```
+BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─JWT_PASSTHROUGH─▶ エージェント（Runtime、AGUI）
+エージェント ─利用者の JWT─▶ gekko-tools（MCP）─トークン交換（aud = aws-role）─────────▶ gekko_connector_aws（Runtime、MCP）
+                                        └─トークン交換（aud = github-connector）─▶ gekko_connector_github（Runtime、MCP）
+```
+- `gekko-tools` の設定: `protocolType: MCP`、対応する版は `2025-11-25` と `2025-06-18`、セッションあり（3600秒）、応答のストリーミングあり。
+- ターゲット `aws` と `github`: `mcp.mcpServer`。エンドポイントは Runtime の呼び出しの URL（ARN を URL エンコードしたもの）。`listingMode: DYNAMIC`。
+- 外向きの認証: `OAUTH`、`grantType: TOKEN_EXCHANGE`。宛先は `customParameters.resource` で、ターゲットごとに変えた。
+  - provider は、はじめ B5 の `b5-obo` を使った。役割（ツール用 Gateway のトークン交換）に合わせて `cognito-token-exchange` を作り直し、`b5-obo` は削除した。設定の中身は同じ。
+  - AWS と GitHub で provider を分けなかった。2つのターゲットは同じ Gateway のロールで交換を頼むので、provider を分けても守れる範囲は広がらない。トークンは `aud` で分かれ、それぞれの受け取り手（IAM のロール、GitHub の中継）は自分の `aud` しか受け付けない。
+- B5 の変換役（`probes/b5-relay`、トークンの種類のラベルを付け直す Lambda）の許可リスト（`ALLOWED_PRINCIPALS`）は、ツール用 Gateway のロールだけにした。
+- 中継の Runtime は MCP プロトコル（`0.0.0.0:8000/mcp`）にした。受け付けは `allowedAudience` で、自分宛てのトークンだけにした。利用者の元のトークンでは、中継を直接呼べない。
+- connector-aws は、届いたトークン（aud = aws-role）で、そのまま `AssumeRoleWithWebIdentity` する。中継の中での OBO はやめた。
+- 使わせる AWS のツールの許可リストは、エージェントの `allowedTools` から、connector-aws に移した。一覧から外し、呼び出しも断る。
+- 古い Gateway（`gekko-probe`）は置き換えで消えた。名前は用途に合わせて `gekko-agent` と `gekko-tools` にした。
+
+### 確かめた結果
+確かめ用の MCP の Gateway と、最小の MCP サーバー（Runtime）を一時的に作った。結論が出たあと削除し、API で消えたことを見た。
+- **MCP サーバーのターゲットは、トークンのパススルーに対応しない**（文書の対応表）。利用者の身元を渡す手段は、トークン交換だけだった。
+- **Gateway のトークン交換は、B5 の変換役を通って成功した。**
+  - つなぎ先の中継（MCP サーバー）に届いたトークン: `sub` = 利用者、`act` = エージェントの M2M クライアント、`aud` = `customParameters.resource` の値。
+  - `email`、`email_verified`、SourceIdentity 用の claim も入っていた。
+  - Runtime は、このトークンから workload access token を作った。
+- **セッション**: 中継には `Mcp-Session-Id` が届いた。Gateway のセッションの中では同じ値で、Gateway のセッションごと・利用者ごとに別の値だった。Runtime のセッション ID のヘッダーは届かない。
+- **URL モードのエリシテーション**: 中継が `tools/call` に返した `URLElicitationRequiredError`（-32042）は、Gateway を通ってそのままクライアントに届いた。
+- **ロールセッション**: connector-aws のロールセッションの `sourceIdentity` は、利用者の `sub` だった（中継の記録）。
+- 許可していないツール（`aws___get_presigned_url`）の呼び出しは、中継が断った。Gateway はこれを `isError` の結果に変えて返した。
+
+### つなぎ先の状態の伝え方を変えた
+- 独自のメソッド `gekko/status` は、MCP ターゲットを通らない。接続の状態をツールとして出すのも、MCP の使い方に合わない（Claude Code でも、認証の要否は接続の層で示す）。実行の前の状態の確認は、やめた。
+- GitHub に未接続のとき、または照合に通らないとき、中継は `tools/call` に -32042 を返す。同意の URL と、利用者向けの文（照合に失敗した理由を含む）を載せる。
+- Claude Code は、-32042 を受け取ると `onElicitation` を呼ぶ。エージェントは、URL を AG-UI の `CUSTOM` イベント（`gekko.connect_required`）で画面に渡す。Claude Code には `cancel` を返す。
+- 未接続でも GitHub のツールが一覧に出るように、上流の一覧の写し（23個）を中継に同梱した。写しは `packages/connectors/scripts/snapshot-github-tools.mjs` で作る。
+
+### エージェント全体での結果（me は GitHub に接続済み、other は未接続）
+| 利用者 | 使ったツール | 最初のイベント | 全体 | 結果 |
+|---|---|---|---|---|
+| me | AWS の `list_regions`、GitHub の `get_me` | 2.3秒 | 25.5秒 | 両方成功 |
+| other | GitHub の `get_me` | 3.2秒 | 40.5秒 | 画面に同意のリンクが届いた |
+
+- 各1回。応答の時間は、Claude の応答のばらつきに左右される。21節の後の形は、最初のイベントが 5.6 秒、全体が 32.4 秒だった。最初のイベントが早くなったのは、実行の前の状態の確認をやめたため。
+- other の応答の文に、URL は入っていなかった。モデルには、「URL を開く手順がキャンセルされた」とだけ伝わった。
+- エージェントと中継のログに、JWT、GitHub のトークン、Claude のトークン、同意の URL の文字列は出ていなかった。
+
+### 気づいたこと
+- **MCP プロトコルの Runtime のヘルスチェックは、認証なしの MCP の `ping` を `POST /mcp` に送る。** 2xx を返さないと Runtime が起動しない。最初のデプロイは、中継が 401 を返したため失敗し、スタックがロールバックした。`ping` だけは、利用者を確かめる前に答える形に直した。
+- **Gateway の `tools/list` は、ターゲットごとにページを分けて返す**（`nextCursor`）。次のページを読まないと、2つ目のターゲットのツールが見えない。Claude Code は次のページまで読む。
+- **DYNAMIC の一覧は遅い。** Claude Code は接続の直後に、`resources/list`・`prompts/list`・`tools/list` を、合わせて10回ほど呼ぶ。Gateway はそのたびに、両方の中継に問い合わせる（新しいセッションごとに Runtime が冷えた状態から起動し、トークンも交換する）。1回あたり 2.5〜8 秒かかり、実行の全体が約60秒になった。
+  - エージェントの中で Gateway を呼ぶプロキシ（`packages/agent/src/mcp-proxy.ts`）が、`resources/list`・`resources/templates/list`・`prompts/list` には空の一覧を自分で返す形にした。このエージェントはツールしか使わない。
+- Gateway は、ターゲットごとに `initialize` を2回送る（一覧のときと、呼び出しのとき）。
+- Claude Code が最初に送る `server/discover` に、Gateway は 400 を返す。Claude Code は無視して進む。
