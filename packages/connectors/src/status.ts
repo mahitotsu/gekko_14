@@ -7,6 +7,7 @@
 // 記録には、トークンの client_id、scope、iat、jti を残す（core が出す。Identity が M2M のトークンを使い回すかを、jti で見る）。
 import { CloudWatchClient, GetMetricDataCommand, ListMetricsCommand, type MetricDataQuery } from '@aws-sdk/client-cloudwatch';
 import { startConnector, type McpTool } from './core.js';
+import definition from './tools/status.json' with { type: 'json' };
 
 const cw = new CloudWatchClient({ region: process.env.AWS_REGION });
 // 見る部品。表示名 → ID（Gateway と Runtime は ID、Lambda は関数名）。CDK が環境変数で渡す。
@@ -19,15 +20,8 @@ const AGENTCORE_NAMESPACE = 'AWS/Bedrock-AgentCore';
 const COUNT_METRICS = { calls: 'Invocations', systemErrors: 'SystemErrors', userErrors: 'UserErrors', throttles: 'Throttles' } as const;
 const ERROR_RATE_WARN = 0.05;
 
-const tools: McpTool[] = [{
-  name: 'site_status',
-  description: 'このサイト（gekko agent）の稼働状況を返す。入口とツールの Gateway、エージェントとつなぎ先の Runtime、Web アプリと変換役の Lambda について、呼び出し数、エラー、絞り込み（スロットリング）の数を集計する。誰が聞いても同じ内容になる。',
-  inputSchema: {
-    type: 'object',
-    properties: { minutes: { type: 'integer', minimum: 5, maximum: 1440, description: '集計する直近の時間（分、5〜1440、既定60）' } },
-    additionalProperties: false,
-  },
-}];
+// ツールの定義は JSON に置く。ツール用 Gateway のターゲットにも、同じ定義を渡す（infra/lib/tool-schemas.ts）。
+const tools = definition.tools as McpTool[];
 
 type Counts = { calls: number; systemErrors: number; userErrors: number; throttles: number };
 const zero = (): Counts => ({ calls: 0, systemErrors: 0, userErrors: 0, throttles: 0 });

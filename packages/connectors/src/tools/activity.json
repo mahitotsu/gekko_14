@@ -1,0 +1,15 @@
+{
+  "tools": [
+    {
+      "name": "my_activity",
+      "description": "話しかけている利用者本人の、このサイトでの操作の記録（利用履歴、アクティビティ）を返す。エージェントが使ったツール（AWS、GitHub、稼働状況など）の呼び出しと、利用者の代理で呼んだ AWS の API（CloudTrail）を、新しい順に並べる。誰の記録かは、ログインしている利用者で決まる。他の利用者の記録は取れないので、利用者を指定する引数はない。サイト全体の状態は site_status を使う。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "hours": { "type": "integer", "minimum": 1, "maximum": 72, "description": "さかのぼる時間（1〜72、既定24）" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

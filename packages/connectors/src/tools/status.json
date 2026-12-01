@@ -1,0 +1,15 @@
+{
+  "tools": [
+    {
+      "name": "site_status",
+      "description": "このサイト（gekko agent）の稼働状況（ステータス）を返す。障害が起きていないか、エラーが増えていないか、混雑していないかを調べるときに使う。入口とツールの Gateway、エージェントとつなぎ先の Runtime、Web アプリ（BFF）と変換役の Lambda について、直近の呼び出し数、サーバー側と利用者側のエラー、絞り込み（スロットリング）の数を集計し、部品ごとに「正常」「障害の疑い」などを判定する。サイト全体の集計なので、誰が聞いても同じ内容になる。個人の操作の記録は含まない（それは activity の my_activity）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "minutes": { "type": "integer", "minimum": 5, "maximum": 1440, "description": "集計する直近の時間（分、5〜1440、既定60）" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,61 @@
+{
+  "aws": {
+    "all": {
+      "prepend": "【このサイトの AWS】このサイト（gekko agent）が動いている AWS アカウントを、話しかけている利用者の代理として、読み取り専用のロールで調べる。作成・変更・削除はできない（AccessDenied になる）。CloudTrail には利用者の身元が残る。"
+    },
+    "tools": {
+      "aws___run_script": {
+        "prepend": "AWS の API（boto3 の読み取りの操作）を呼んで、リソースの一覧や設定を調べるときに使う。このサイトのリソースは ap-northeast-1 にある。"
+      },
+      "aws___search_documentation": {
+        "prepend": "AWS の公式ドキュメントを検索するときに使う（アカウントのリソースは調べない）。"
+      },
+      "aws___read_documentation": {
+        "prepend": "AWS の公式ドキュメントのページを読むときに使う（アカウントのリソースは調べない）。"
+      },
+      "aws___retrieve_skill": {
+        "prepend": "AWS の作業の手順（スキル）を読むときに使う。"
+      },
+      "aws___list_regions": {
+        "prepend": "AWS のリージョンの一覧を調べるときに使う。"
+      },
+      "aws___get_regional_availability": {
+        "prepend": "AWS のサービスや機能が、どのリージョンで使えるかを調べるときに使う。"
+      },
+      "aws___get_tasks": {
+        "prepend": "run_script などが返した、時間のかかる処理の結果を取りに行くときに使う。"
+      }
+    }
+  },
+  "github": {
+    "all": {
+      "prepend": "【GitHub】話しかけている利用者本人の GitHub のアカウントの権限で、読める範囲だけを読む（読み取りのみ）。未接続なら、画面に同意のリンクが出る。"
+    },
+    "tools": {
+      "get_me": {
+        "prepend": "利用者がつないだ GitHub のアカウント名などを調べるときに使う。"
+      },
+      "get_file_contents": {
+        "prepend": "リポジトリのファイルやディレクトリの中身（ソースコード、README）を読むときに使う。"
+      },
+      "search_code": {
+        "prepend": "ソースコードを語で検索するときに使う。"
+      },
+      "list_commits": {
+        "prepend": "リポジトリの変更の履歴（コミットの一覧）を調べるときに使う。"
+      },
+      "get_commit": {
+        "prepend": "1つのコミットの変更の中身を読むときに使う。"
+      },
+      "list_issues": {
+        "prepend": "リポジトリの Issue の一覧を調べるときに使う。"
+      },
+      "issue_read": {
+        "prepend": "1つの Issue の本文やコメントを読むときに使う。"
+      },
+      "search_issues": {
+        "prepend": "Issue を語で検索するときに使う。"
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import { toolSchemaPayload } from './tool-schemas';
 
 /**
  * 段階1の手順 1-0 で、文書だけでは分からない点を実機で確かめるための最小構成。
@@ -115,8 +116,10 @@ export class ProbeStack extends cdk.Stack {
       resources: vault(tokenExchangeProvider),
     }));
     toolsGatewayRole.addToPolicy(new iam.PolicyStatement({ actions: ['sts:GetWebIdentityToken'], resources: ['*'] }));
-    const toolsGateway = new agentcore.CfnGateway(this, 'ToolsGateway', {
-      name: 'gekko-tools',
+    // セマンティック検索は、ターゲットがある Gateway にはあとから有効にできない（"Search type cannot be updated to SEMANTIC
+    // for a gateway with 1 or more targets"）。そのため、検索を有効にした Gateway を新しい名前（gekko-tools-v2）で作り直した。
+    const toolsGateway = new agentcore.CfnGateway(this, 'ToolsGatewayV2', {
+      name: 'gekko-tools-v2',
       description: 'MCP gateway that aggregates the connector MCP servers (AWS MCP, GitHub MCP)',
       roleArn: toolsGatewayRole.roleArn,
       protocolType: 'MCP',
@@ -126,6 +129,8 @@ export class ProbeStack extends cdk.Stack {
         // セッション: 会話ごとに、つなぎ先の中継とのセッションを持つ。エリシテーションの前提でもある。
         sessionConfiguration: { sessionTimeoutInSeconds: 3600 },
         streamingConfiguration: { enableResponseStreaming: true },
+        // セマンティック検索: Gateway が x_amz_bedrock_agentcore_search のツールを足す。ターゲットが DEFAULT のときだけ動く。
+        searchType: 'SEMANTIC',
       } },
       authorizerType: 'CUSTOM_JWT',
       authorizerConfiguration: {
@@ -190,7 +195,7 @@ export class ProbeStack extends cdk.Stack {
       deliverTraces(prefix, gw.attrGatewayArn, name);
     };
     governGateway('AgentGateway', agentGateway, 'gekko-agent');
-    governGateway('ToolsGateway', toolsGateway, 'gekko-tools');
+    governGateway('ToolsGatewayV2', toolsGateway, 'gekko-tools-v2');
 
 
     // ---------- Cognito ユーザー → AWS ロールセッション（採用した方式 B5） ----------
@@ -462,7 +467,10 @@ export class ProbeStack extends cdk.Stack {
     deliverTraces('ConnectorGithubRuntime', connectorGithub.attrAgentRuntimeArn, 'gekko-connector-github');
     deliverTraces('ConnectorActivityRuntime', connectorActivity.attrAgentRuntimeArn, 'gekko-connector-activity');
     // MCP のターゲット。ツールの名前は <ターゲット>___<ツール> になる。
-    // - listingMode DYNAMIC: ツールの一覧を、呼ばれた時点で利用者のトークンで取る（利用者ごとに使えるものが違うため）
+    // - listingMode DEFAULT + mcpToolSchema: ツールの定義を Gateway に直接渡し、tools/list にその場で答えさせる。
+    //   DYNAMIC では、Gateway が一覧のたびに全ターゲットに問い合わせ、ターゲットごとに1ページずつ返すので、30秒以上かかった。
+    //   同期（サーバーから一覧を取る）はしない。ユーザーのトークンがない同期は M2M で来るが、中継とサービスは受け付けないため。
+    //   定義は infra/lib/tool-schemas.ts が作る（写し + このサイト向けの上書き）。
     // - OAUTH + TOKEN_EXCHANGE: MCP サーバーのターゲットはトークンのパススルーに対応しないので、利用者の JWT を交換して渡す
     const runtimeMcpUrl = (rt: agentcore.CfnRuntime) => cdk.Fn.join('', [
       `https://bedrock-agentcore.${this.region}.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3A${this.region}%3A${this.account}%3Aruntime%2F`,
@@ -477,7 +485,7 @@ export class ProbeStack extends cdk.Stack {
       new agentcore.CfnGatewayTarget(this, id, {
         gatewayIdentifier: toolsGateway.attrGatewayIdentifier,
         name,
-        targetConfiguration: { mcp: { mcpServer: { endpoint: runtimeMcpUrl(rt), listingMode: 'DYNAMIC' } } },
+        targetConfiguration: { mcp: { mcpServer: { endpoint: runtimeMcpUrl(rt), listingMode: 'DEFAULT', mcpToolSchema: { inlinePayload: toolSchemaPayload(name) } } } },
         credentialProviderConfigurations: [{
           credentialProviderType: 'OAUTH',
           credentialProvider: { oauthCredentialProvider: {
@@ -563,7 +571,7 @@ export class ProbeStack extends cdk.Stack {
       new agentcore.CfnGatewayTarget(this, 'StatusMcpTarget', {
         gatewayIdentifier: toolsGateway.attrGatewayIdentifier,
         name: 'status',
-        targetConfiguration: { mcp: { mcpServer: { endpoint: runtimeMcpUrl(connectorStatus), listingMode: 'DYNAMIC' } } },
+        targetConfiguration: { mcp: { mcpServer: { endpoint: runtimeMcpUrl(connectorStatus), listingMode: 'DEFAULT', mcpToolSchema: { inlinePayload: toolSchemaPayload('status') } } } },
         credentialProviderConfigurations: [{
           credentialProviderType: 'OAUTH',
           credentialProvider: { oauthCredentialProvider: {

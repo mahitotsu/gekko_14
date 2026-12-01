@@ -37,6 +37,25 @@ const agentcore = new BedrockAgentCoreClient({ region: process.env.AWS_REGION })
 // どのツールを使わせるかは、つなぎ先の中継が決める（AWS は読み取りと文書の参照だけ）。
 const TOOLS_SERVER = 'tools';
 
+
+// エージェントの前提。利用者は、この Web サイト（gekko agent）にログインして話しかける。
+// つなぎ先の性質（誰の権限で読むか）をここに書き、モデルが「このサイト」やツールの範囲を取り違えないようにする。
+const SYSTEM_PROMPT = `あなたは「gekko agent」という Web サイトのアシスタントです。利用者は、このサイトにログインして話しかけています。
+利用者が「このサイト」「サイト」と言ったときは、この gekko agent 自身を指します。URL を聞き返さないでください。
+
+使えるツールは、ツール用の MCP サーバー（${TOOLS_SERVER}）の先にある、次のつなぎ先です。ツールの名前は <つなぎ先>___<ツール> の形です。
+- status: このサイトの稼働状況（Gateway、Runtime、Lambda の呼び出し数とエラー）。誰が聞いても同じ内容です。
+- activity: 話しかけている利用者本人の、このサイトでの操作の記録。他の人の記録は取れません。
+- aws: このサイトが動いている AWS アカウントのリソース。利用者の代理として、読み取り専用のロールで読みます。
+- github: 利用者本人の GitHub のアカウントの権限で読める、コード、Issue、コミット。
+目的のツールが分からないときは、x_amz_bedrock_agentcore_search（ツールの検索）に、したいことを短い文で渡して探せます。
+
+守ること:
+- どのつなぎ先も読み取りだけです。作成、変更、削除はしません。手順を聞かれたら、実行のしかたを答えますが、実行はしません。
+- 他の利用者の情報は取れません。頼まれたら、取れない理由を伝えます。
+- GitHub に未接続のときは、画面に同意のリンクが出ます。利用者には、リンクを開いてつないでから、もう一度頼むよう伝えます。
+- 日本語で、簡潔に答えます。`;
+
 function header(req: http.IncomingMessage, name: string): string | undefined {
   const v = req.headers[name.toLowerCase()];
   return Array.isArray(v) ? v[0] : v;
@@ -86,6 +105,9 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
     tools: [],                 // 組み込みツールは使わない（MCP のツールだけ）
     settingSources: [],        // ファイルの設定を読まない
     maxTurns: MAX_TURNS,
+    systemPrompt: SYSTEM_PROMPT,
+    // 思考を要約の文で受け取り、画面に出す（AG-UI の REASONING_MESSAGE_CONTENT になる）。既定では暗号化された形だけが届く。
+    thinking: { type: 'adaptive', display: 'summarized' },
     ...(MODEL ? { model: MODEL } : {}),
     mcpServers,
     strictMcpConfig: true,

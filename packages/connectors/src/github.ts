@@ -5,7 +5,7 @@
 // - トークンを使う前に照合する。照合の条件（CHECKS）をすべて満たしたときだけ使う（status: connected）。
 //   満たさなければ使わず、同意をやり直すための URL を返す（status: rejected）。forceAuthentication で呼ぶので、保管庫のトークンは消える。
 // - 上流には、Bearer のトークンと、読み取りだけ・使う機能を絞るヘッダーを付ける。
-// - 使えないときの tools/list には、上流の一覧の写し（github-tools.json、scripts/snapshot-github-tools.mjs で作る）を返す。
+// - 使えないときの tools/list には、上流の一覧の写し（github-tools.json、scripts/snapshot-tools.mjs --target github で作る）を返す。
 //   ツールが呼ばれたら、core が同意の URL を URL モードのエリシテーション（-32042）で返す。
 // 照合の条件は差し替えられる。本番の SAML SSO では、IdP の ID（GitHub Enterprise Cloud の externalIdentities）で照合する条件にする。
 // トークンとメールアドレスの値は、ログにも応答にも出さない。

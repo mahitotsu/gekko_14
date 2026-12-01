@@ -17,6 +17,7 @@
 import { CloudWatchLogsClient, DescribeLogGroupsCommand, StartQueryCommand, GetQueryResultsCommand, StopQueryCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { CloudTrailClient, LookupEventsCommand } from '@aws-sdk/client-cloudtrail';
 import { startConnector, type McpTool } from './core.js';
+import definition from './tools/activity.json' with { type: 'json' };
 
 const region = process.env.AWS_REGION;
 const logs = new CloudWatchLogsClient({ region });
@@ -30,15 +31,8 @@ const MAX_TRAIL_PAGES = 5; // 1ページ50件（ロールセッションの検�
 const MAX_SESSION_PAGES = 2; // ロールセッションごと、リージョンごと
 const QUERY_WAIT_MS = 20_000;
 
-const tools: McpTool[] = [{
-  name: 'my_activity',
-  description: 'このサイトでの、あなた（ログインしているユーザー）自身の操作の記録を返す。エージェントが使ったツールと、AWS の API の呼び出し（CloudTrail）。他の人の記録は返せない。',
-  inputSchema: {
-    type: 'object',
-    properties: { hours: { type: 'integer', minimum: 1, maximum: 72, description: 'さかのぼる時間（1〜72、既定24）' } },
-    additionalProperties: false,
-  },
-}];
+// ツールの定義は JSON に置く。ツール用 Gateway のターゲットにも、同じ定義を渡す（infra/lib/tool-schemas.ts）。
+const tools = definition.tools as McpTool[];
 
 type LogRow = { time: string; source: string; event: string; rpc: string; status: string };
 

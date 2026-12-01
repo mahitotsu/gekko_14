@@ -9,14 +9,16 @@ import crypto from 'node:crypto';
 import { STSClient, AssumeRoleWithWebIdentityCommand } from '@aws-sdk/client-sts';
 import { SignatureV4 } from '@smithy/signature-v4';
 import { startConnector, type CallContext, type Upstream } from './core.js';
+import snapshot from './aws-tools.json' with { type: 'json' };
 
 const region = process.env.AWS_REGION;
 // AssumeRoleWithWebIdentity は署名しない呼び出し。この中継の実行ロールの認証情報は使わない。
 const anonymousSts = new STSClient({ region, credentials: { accessKeyId: 'unused', secretAccessKey: 'unused' } });
 const endpoint = new URL(process.env.AWS_MCP_ENDPOINT ?? 'https://aws-mcp.us-east-1.api.aws/mcp');
 // AWS MCP Server のツールのうち、使わせるもの（読み取りと文書の参照）。presigned URL の発行は使わせない。
-const ALLOW_TOOLS = ['run_script', 'get_tasks', 'list_regions', 'get_regional_availability', 'search_documentation', 'read_documentation', 'retrieve_skill']
-  .map((t) => `aws___${t}`);
+// 写し（aws-tools.json）に入っているものだけを使わせる。ツール用 Gateway に見せる定義も、同じ写しから作る（infra/lib/tool-schemas.ts）。
+// 使わせるツールを変えるときは、写しを編集する（足すときは、上流の定義を写しに足す）。
+const ALLOW_TOOLS = (snapshot.tools as { name: string }[]).map((t) => t.name);
 
 type Creds = { accessKeyId: string; secretAccessKey: string; sessionToken: string; expiration?: Date };
 let cached: { creds: Creds; assumedRoleArn: string } | undefined;
