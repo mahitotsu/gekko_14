@@ -207,6 +207,29 @@ export class ProbeStack extends cdk.Stack {
     // GitHub の中継の宛先。中継の Runtime は、この宛先のトークンだけを受け付ける（利用者の元のトークンでは直接呼べない）。
     const githubConnectorAudience = 'https://github-connector.gekko.internal';
     userPool.addResourceServer('GithubConnectorResourceServer', { identifier: githubConnectorAudience, userPoolResourceServerName: 'github-connector' });
+    // アクティビティの中継の宛先（OBO、OAuth のまま）。GitHub と同じく、この宛先に交換したトークンだけを受け付ける。
+    const activityConnectorAudience = 'https://activity.gekko.internal';
+    userPool.addResourceServer('ActivityConnectorResourceServer', { identifier: activityConnectorAudience, userPoolResourceServerName: 'activity-connector' });
+    // サイトの稼働状況（2LO、client_credentials）。ユーザーのいないトークンで、スコープ read を持つクライアントだけが読める。
+    const statusIdentifier = 'https://status.gekko.internal';
+    const statusScope = `${statusIdentifier}/read`;
+    const statusResourceServer = userPool.addResourceServer('StatusResourceServer', {
+      identifier: statusIdentifier,
+      userPoolResourceServerName: 'status',
+      scopes: [new cognito.ResourceServerScope({ scopeName: 'read', scopeDescription: 'read the site status' })],
+    });
+    // 2LO の身元（アプリ）。OBO の actor（agent-actor）とは分け、記録の上で混ざらないようにする。
+    // secret は Identity の provider（cognito-status-m2m、scripts/create-status-provider.mjs）に預ける。
+    const statusClient = new cognito.CfnUserPoolClient(this, 'StatusClient', {
+      userPoolId: userPool.userPoolId,
+      clientName: 'status-reader',
+      generateSecret: true,
+      allowedOAuthFlowsUserPoolClient: true,
+      allowedOAuthFlows: ['client_credentials'],
+      allowedOAuthScopes: [statusScope],
+      supportedIdentityProviders: ['COGNITO'],
+    });
+    statusClient.node.addDependency(statusResourceServer);
     const oidc = new iam.CfnOIDCProvider(this, 'CognitoOidcProvider', {
       url: `https://${issuer}`,
       clientIdList: [awsRoleAudience],
@@ -258,6 +281,8 @@ export class ProbeStack extends cdk.Stack {
     // つなぎ先への中継（connector）の Runtime のロール
     const connectorAwsRole = agentcoreServiceRole('ConnectorAwsRole');
     const connectorGithubRole = agentcoreServiceRole('ConnectorGithubRole');
+    const connectorStatusRole = agentcoreServiceRole('ConnectorStatusRole');
+    const connectorActivityRole = agentcoreServiceRole('ConnectorActivityRole');
 
     // 中継: 送り元（Identity）を STS の JWT で識別し、subject_token_type を付け直して Cognito に渡す
     const b5Relay = new lambda.Function(this, 'B5Relay', {
@@ -363,7 +388,7 @@ export class ProbeStack extends cdk.Stack {
     // ---------- 段階3: つなぎ先への中継（connector）。ツール用 Gateway の MCP ターゲットにし、エージェントの出口を Gateway に一本化する ----------
     // 同じ .zip から、入口だけを変えて Runtime（MCP プロトコル）を2つ作る。ロールはそれぞれ自分の分の権限だけを持つ。
     const connectorCode = new s3assets.Asset(this, 'ConnectorCode', { path: path.join(__dirname, '../../packages/connectors/.build') });
-    for (const role of [connectorAwsRole, connectorGithubRole]) {
+    for (const role of [connectorAwsRole, connectorGithubRole, connectorStatusRole, connectorActivityRole]) {
       connectorCode.grantRead(role);
       role.addToPolicy(new iam.PolicyStatement({
         actions: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents', 'logs:DescribeLogStreams', 'logs:DescribeLogGroups'],
@@ -381,15 +406,44 @@ export class ProbeStack extends cdk.Stack {
       actions: ['secretsmanager:GetSecretValue'],
       resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/oauth2/github-*`],
     }));
-    // 中継は、自分宛て（aud）に交換されたトークンだけを受け付ける
-    const connectorRuntime = (id: string, name: string, role: iam.Role, entry: string, audience: string, env: Record<string, string>) => {
+    // connector-activity: 本人のアクティビティを読む。ロールは全員の分を読めるので、本人の分に絞るのはコード（sub）の役目。
+    connectorActivityRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['logs:DescribeLogGroups'],
+      resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:*`],
+    }));
+    connectorActivityRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['logs:StartQuery'],
+      resources: [`arn:aws:logs:${this.region}:${this.account}:log-group:/aws/bedrock-agentcore/runtimes/*`],
+    }));
+    connectorActivityRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['logs:GetQueryResults', 'logs:StopQuery', 'cloudtrail:LookupEvents'], // リソースでは絞れない
+      resources: ['*'],
+    }));
+    // connector-status: サイトの稼働状況を、CloudWatch のメトリクスから読む（リソースでは絞れない）
+    connectorStatusRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['cloudwatch:ListMetrics', 'cloudwatch:GetMetricData'],
+      resources: ['*'],
+    }));
+    // ツール用 Gateway: 稼働状況のターゲットのために、Identity の M2M のフローでトークンを取る（2LO、secret は Identity が読む）
+    const statusProvider = 'cognito-status-m2m';
+    toolsGatewayRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:GetWorkloadAccessToken', 'bedrock-agentcore:GetResourceOauth2Token'],
+      resources: vault(statusProvider),
+    }));
+    toolsGatewayRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [`arn:aws:secretsmanager:${this.region}:${this.account}:secret:bedrock-agentcore-identity!default/oauth2/${statusProvider}-*`],
+    }));
+    // 受け付けるトークン: OBO の中継は、自分宛て（aud）に交換されたトークンだけ。2LO の中継は、決めたクライアントとスコープのトークンだけ。
+    type Inbound = { allowedAudience: string[] } | { allowedClients: string[]; allowedScopes: string[] };
+    const connectorRuntime = (id: string, name: string, role: iam.Role, entry: string, inbound: string | Inbound, env: Record<string, string>) => {
       const rt = new agentcore.CfnRuntime(this, id, {
         agentRuntimeName: name,
         roleArn: role.roleArn,
         protocolConfiguration: 'MCP',
         networkConfiguration: { networkMode: 'PUBLIC' },
         agentRuntimeArtifact: { codeConfiguration: { code: { s3: { bucket: connectorCode.s3BucketName, prefix: connectorCode.s3ObjectKey } }, runtime: 'NODE_22', entryPoint: [entry] } },
-        authorizerConfiguration: { customJwtAuthorizer: { discoveryUrl, allowedAudience: [audience] } },
+        authorizerConfiguration: { customJwtAuthorizer: { discoveryUrl, ...(typeof inbound === 'string' ? { allowedAudience: [inbound] } : inbound) } },
         requestHeaderConfiguration: { requestHeaderAllowlist: ['Authorization'] },
         environmentVariables: { ...env, ...otelEnv(name.replace(/_/g, '-')) },
         lifecycleConfiguration: { idleRuntimeSessionTimeout: 300, maxLifetime: 3600 },
@@ -404,7 +458,9 @@ export class ProbeStack extends cdk.Stack {
       GITHUB_PROVIDER: 'github', GITHUB_ORG: this.node.tryGetContext('githubOrg') ?? '',
     });
     deliverTraces('ConnectorAwsRuntime', connectorAws.attrAgentRuntimeArn, 'gekko-connector-aws');
+    const connectorActivity = connectorRuntime('ConnectorActivityRuntime', 'gekko_connector_activity', connectorActivityRole, 'activity-main.js', activityConnectorAudience, {});
     deliverTraces('ConnectorGithubRuntime', connectorGithub.attrAgentRuntimeArn, 'gekko-connector-github');
+    deliverTraces('ConnectorActivityRuntime', connectorActivity.attrAgentRuntimeArn, 'gekko-connector-activity');
     // MCP のターゲット。ツールの名前は <ターゲット>___<ツール> になる。
     // - listingMode DYNAMIC: ツールの一覧を、呼ばれた時点で利用者のトークンで取る（利用者ごとに使えるものが違うため）
     // - OAUTH + TOKEN_EXCHANGE: MCP サーバーのターゲットはトークンのパススルーに対応しないので、利用者の JWT を交換して渡す
@@ -412,7 +468,12 @@ export class ProbeStack extends cdk.Stack {
       `https://bedrock-agentcore.${this.region}.amazonaws.com/runtimes/arn%3Aaws%3Abedrock-agentcore%3A${this.region}%3A${this.account}%3Aruntime%2F`,
       rt.attrAgentRuntimeId, '/invocations?qualifier=DEFAULT',
     ]);
-    for (const [id, name, rt, audience] of [['AwsMcpTarget', 'aws', connectorAws, awsRoleAudience], ['GithubMcpTarget', 'github', connectorGithub, githubConnectorAudience]] as const) {
+    const oboTargets = [
+      ['AwsMcpTarget', 'aws', connectorAws, awsRoleAudience],
+      ['GithubMcpTarget', 'github', connectorGithub, githubConnectorAudience],
+      ['ActivityMcpTarget', 'activity', connectorActivity, activityConnectorAudience],
+    ] as const;
+    for (const [id, name, rt, audience] of oboTargets) {
       new agentcore.CfnGatewayTarget(this, id, {
         gatewayIdentifier: toolsGateway.attrGatewayIdentifier,
         name,
@@ -477,6 +538,41 @@ export class ProbeStack extends cdk.Stack {
       logGroup: webLogs,
     });
     const webOrigin = `https://${web.endpoint.domainName}`;
+
+    // ---------- 2LO: サイトの稼働状況（connector-status） ----------
+    // 見る部品の ID を渡す（Gateway、Runtime、Lambda）。自分自身の Runtime は、参照が輪になるので入れない。
+    const connectorStatus = connectorRuntime('ConnectorStatusRuntime', 'gekko_connector_status', connectorStatusRole, 'status-main.js',
+      { allowedClients: [statusClient.ref], allowedScopes: [statusScope] }, {
+        STATUS_COMPONENTS: cdk.Stack.of(this).toJsonString({
+          agentcore: {
+            'エージェント用 Gateway': agentGateway.attrGatewayIdentifier,
+            'ツール用 Gateway': toolsGateway.attrGatewayIdentifier,
+            'エージェント（Runtime）': agentRuntime.attrAgentRuntimeId,
+            'AWS の中継': connectorAws.attrAgentRuntimeId,
+            'GitHub の中継': connectorGithub.attrAgentRuntimeId,
+            'アクティビティの中継': connectorActivity.attrAgentRuntimeId,
+          },
+          lambdaWeb: { 'Web アプリ（BFF）': web.webFunctionName },
+          lambda: { 'B5 の変換役': b5Relay.functionName },
+        }),
+      });
+    deliverTraces('ConnectorStatusRuntime', connectorStatus.attrAgentRuntimeArn, 'gekko-connector-status');
+    // provider（cognito-status-m2m）は、クライアントを作ったあとに scripts/create-status-provider.mjs で作る。
+    // そのため、ターゲットは -c statusProvider=true のときだけ作る（デプロイを2回に分ける）。
+    if (this.node.tryGetContext('statusProvider') === 'true' || this.node.tryGetContext('statusProvider') === true) {
+      new agentcore.CfnGatewayTarget(this, 'StatusMcpTarget', {
+        gatewayIdentifier: toolsGateway.attrGatewayIdentifier,
+        name: 'status',
+        targetConfiguration: { mcp: { mcpServer: { endpoint: runtimeMcpUrl(connectorStatus), listingMode: 'DYNAMIC' } } },
+        credentialProviderConfigurations: [{
+          credentialProviderType: 'OAUTH',
+          credentialProvider: { oauthCredentialProvider: {
+            providerArn: `arn:aws:bedrock-agentcore:${this.region}:${this.account}:token-vault/default/oauth2credentialprovider/${statusProvider}`,
+            scopes: [statusScope], grantType: 'CLIENT_CREDENTIALS',
+          } },
+        }],
+      }).node.addDependency(toolsGatewayRole);
+    }
     // 段階3: GitHub の中継の戻り先（BFF）。許可する Organization は、デプロイのときに -c githubOrg=<名前> で渡す。
     connectorGithub.environmentVariables = {
       ...(connectorGithub.environmentVariables as Record<string, string>),
@@ -531,6 +627,8 @@ export class ProbeStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserClientId', { value: userClient.userPoolClientId });
     new cdk.CfnOutput(this, 'AgentClientId', { value: agentClient.ref });
+    new cdk.CfnOutput(this, 'StatusClientId', { value: statusClient.ref });
+    new cdk.CfnOutput(this, 'StatusScope', { value: statusScope });
     new cdk.CfnOutput(this, 'CognitoDomain', { value: domain.baseUrl() });
     new cdk.CfnOutput(this, 'AgentGatewayId', { value: agentGateway.attrGatewayIdentifier });
     new cdk.CfnOutput(this, 'ToolsGatewayUrl', { value: toolsGateway.attrGatewayUrl });

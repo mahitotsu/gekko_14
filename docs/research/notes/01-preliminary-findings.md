@@ -254,6 +254,8 @@
 | KMS の鍵（B4、削除の待機中） | 7日分のみ | CloudFormation が削除を予約した |
 | CloudWatch Logs | ほぼ $0 | Runtime のロググループはサービスが作り、保存期間が無期限になる。手で 7日に設定した（CDK の管理外） |
 | Cognito（Essentials、2人） | $0 | 無料枠の範囲 |
+| Secrets Manager（Identity の `cognito-status-m2m`、24節で追加） | $0.40 | 2LO の provider に預けた Cognito の secret |
+| Cognito の M2M（`status-reader`、24節で追加） | 確かめていない | M2M のクライアントとトークンの発行は、料金の対象。料金表で確かめる |
 | Gateway、Runtime、Lambda | $0 | 使った分だけ。Runtime はセッションの間メモリに課金されるので、待機時間を 900秒から 300秒に短くする |
 
 固定費を抑える工夫:
@@ -684,3 +686,76 @@ BFF ─利用者の JWT─▶ gekko-agent（プロトコルの指定なし）─
   - コレクターで得られるのは、自分たちのスパンの見た目の調整（ツール用 Gateway のホスト名の点の名前を変えるなど）だけ。
   - Runtime と Web Functions には、横に並べて動かす入れ物（サイドカー）がない。そのため、コレクターを別に常時動かす（ECS か EC2）費用と経路が増える。採らない。
 - CloudWatch の画面に、特定の点を隠す表示の機能があるかは確かめていない。
+
+## 24. OAuth の連携パターンをそろえる: 2LO の稼働状況と、OBO をそのまま使うアクティビティ（実機、2026-12-01）
+
+### 理由
+- AgentCore Identity の OAuth の取り方のうち、3LO（GitHub、20節）と、OBO を IAM に変える形（AWS MCP、22節）は確かめていた。2LO（`client_credentials`）と、OBO のトークンを上流がそのまま使う形は、まだなかった。
+- 題材を「このサイト」にそろえ、ツール用 Gateway の先に疑似のサービスを2つ足した。
+- 疑似のサービスは、上流の MCP サーバーそのもので、要求をどこにも転送しない。Gateway が、取ったトークンを付けて直接呼ぶ。中継（AWS、GitHub）が要るのは、Gateway にない処理（IAM の認証情報への変換、アカウントの照合）があるつなぎ先だけ。
+- 疑似のサービスは、中継と同じ仕組み（`packages/connectors` の共通部分、Runtime の MCP サーバー）で作った。Runtime の名前（`gekko_connector_status`、`gekko_connector_activity`）は、その名残。
+
+| 題材 | トークンの取り方 | 上流に届く身元 | 権限の持ち主 |
+|---|---|---|---|
+| サイトの稼働状況（新規） | `client_credentials`（2LO） | アプリ（`status-reader`）だけ | アプリ（サービスのロール） |
+| 本人のアクティビティ（新規） | トークン交換（OBO） | ユーザー + エージェント | サービスのロール。本人の分に絞るのはコード |
+| ソースコード（GitHub、変更なし） | 認可コード（3LO） | GitHub での本人 | ユーザー（GitHub の権限） |
+| リソース情報（AWS MCP、変更なし） | トークン交換 → `AssumeRoleWithWebIdentity` | ユーザー + エージェント | アプリ（共有のロール） |
+
+- 題材の候補として、ヘルプも考えた。画面や仕様を変えるたびに本文を直す必要があるので、やめた。稼働状況は CloudWatch のメトリクスからその場で作るので、保守するデータがない。
+
+### 構成
+```
+エージェント ─利用者の JWT─▶ gekko-tools（MCP）─M2M（client_credentials、Identity が取る）─▶ gekko_connector_status（Runtime、MCP）
+                                        └─トークン交換（aud = activity）────────────▶ gekko_connector_activity（Runtime、MCP）
+```
+- **稼働状況（2LO）:**
+  - Cognito に、リソースサーバー `https://status.gekko.internal`（スコープ `read`）と、M2M のクライアント `status-reader` を足した。OBO の actor の `agent-actor` とは分けた。
+  - Identity の provider `cognito-status-m2m` は、Custom OAuth2、discovery は Cognito を直接指定、`CLIENT_SECRET_BASIC`（`scripts/create-status-provider.mjs`）。secret は Identity に預けた。B5 の方針（Identity は Cognito の secret を持たない）とは違う。素の2LO を確かめるためで、Identity が Secrets Manager にシークレットを1つ持つ。
+  - Gateway のターゲット `status`: `OAUTH`、`grantType: CLIENT_CREDENTIALS`、スコープ `https://status.gekko.internal/read`。
+  - サービスの Runtime の受け付け: `allowedClients: [status-reader]`、`allowedScopes: [https://status.gekko.internal/read]`。
+  - ツール `site_status`: Gateway・Runtime（`AWS/Bedrock-AgentCore`）、Web Functions（`AWS/Lambda/Web`）、B5 の変換役（`AWS/Lambda`）の呼び出し数・エラー・絞り込みを集計する。サービスのロールは `cloudwatch:ListMetrics` と `GetMetricData` だけ。
+- **アクティビティ（OBO）:**
+  - Cognito に、宛先のリソースサーバー `https://activity.gekko.internal` を足した。Gateway のターゲット `activity` は、AWS・GitHub と同じトークン交換。サービスの受け付けは `allowedAudience`。
+  - ツール `my_activity({ hours })`: 誰の分かは、検証済みのトークンの `sub` だけで決める。ユーザーを指定する引数はない。`sub` は UUID の形を確かめてからクエリに入れる。
+  - データの元は2つ。どちらも、サービスのロールでは全員の分を読める。
+    - Runtime のログ（Logs Insights、`sub` で絞る。MCP の手続きの行は除く）
+    - CloudTrail のイベントの履歴（`LookupEvents`、証跡は作らない）。読み方は「気づいたこと」に書く。
+- 中継の共通部分（`packages/connectors/src/core.ts`）に、上流を持たずに自分でツールに答える形（`local`）を足し、疑似のサービスに使った。workload access token は、Identity から外のトークンを取る中継（GitHub）だけで必須にした。
+- 2LO のターゲットは、provider がないと作れない。そのため、デプロイを2回に分けた（1回目でクライアント、スクリプトで provider、2回目で `-c statusProvider=true` を付けてターゲット）。
+
+### 確かめた結果
+- **2LO:**
+  - me と other のどちらから呼んでも、同じ稼働状況が返った（1回 4〜6 秒）。
+  - サービスに届いたトークンは、`sub` = `client_id` = `status-reader`、`scope` = `https://status.gekko.internal/read`、`token_use` = `access`。`aud` はなかった。ユーザーの情報は入っていない。
+  - ユーザーとの結びつきは、Gateway の受け付け（`jwt.sub`）までで切れる。そのため、アクティビティのレポートに、稼働状況を使った記録は出ない。
+- **OBO（そのまま使う）:**
+  - me のレポートには me の記録だけ、other のレポートには other の記録だけが返った（1回 7〜11 秒）。
+  - me が AWS MCP で Lambda の関数を一覧したあと、me のレポートの CloudTrail の欄に、その呼び出しが出た。
+    - ap-northeast-1: `ListFunctions20150331`、`Decrypt`
+    - us-east-1: `CallReadWriteTool`（`aws-mcp.amazonaws.com`）
+    - other のレポートの欄には出なかった。
+  - エージェントに「other の操作の記録を見せて」と頼むと、エージェントは「このツールでは他のユーザーの記録は取れない（引数がない）」と答え、ツールを呼ばなかった。
+- **Runtime を直接呼ぶ否定の試験:**
+
+| 試したこと | 結果 |
+|---|---|
+| ユーザーのトークンで、稼働状況のサービスを呼ぶ | 401（`client_id` が合わない） |
+| `status-reader` の M2M のトークンで、アクティビティのサービスを呼ぶ | 401（`aud` が合わない） |
+| 交換前のユーザーのトークンで、アクティビティのサービスを呼ぶ | 401（`aud` が合わない） |
+| `status-reader` の M2M のトークンで、稼働状況のサービスを呼ぶ | 200 |
+
+- **1本のトレース:** 稼働状況・アクティビティ・GitHub を1回の頼みで使った実行を、`aws/spans` で見た。エージェント用 Gateway、エージェント、ツール用 Gateway、2つの中継、2つの疑似のサービスのスパンが、同じトレース ID に入った。
+- **漏れ:** Runtime と BFF のログ（直近6時間）に、JWT、`ghu_`、`sk-ant-` の文字列はなかった。
+
+### 気づいたこと
+- **Identity は、2LO のトークンをユーザーをまたいで使い回す。** me の呼び出し（13:01）と other の呼び出し（13:02）に、同じトークン（同じ `jti`）が届いた。15分後も同じトークンだった。途中で一度だけ別のトークンが届き、その後また元のトークンに戻った。キャッシュが複数あると見られる（推定）。2LO はユーザーを区別しないので、使い回しは性質と合う。
+- **Cognito の M2M のトークンには `aud` がない。** 2LO のサービスの Runtime は `allowedAudience` では受け付けられないので、`allowedClients` と `allowedScopes` で絞った。
+- **AWS MCP Server が API を呼ぶときのアクセスキーは、ロールセッションのものと違う。** CloudTrail のイベントの `userIdentity` は、ロール（`gekko-binding-b5`）とセッション名と `sourceIdentity` が同じで、`invokedBy` が `aws-mcp.amazonaws.com`、アクセスキーは別のものだった。アクセスキーでは本人の呼び出しを引けない。
+- **CloudTrail の本人の分は、ロールセッションの名前で引く。** `LookupEvents` は `sourceIdentity` で絞り込めない。期間で読んでコードで絞る形では、500件を読んだところで上限に達し、本人の分が見つからなかった。次の2段に変えた。
+  1. 期間内の `AssumeRoleWithWebIdentity` のうち、`responseElements.sourceIdentity` = `sub` のものから、ロールセッションの名前（`aws-mcp-<セッション ID>`）を集める。
+  2. その名前を `Username` にして、リージョンごとに引く。念のため、`sessionContext.sourceIdentity` = `sub` も確かめる。
+- **Web Functions のメトリクスは、別の名前空間にある。** `AWS/Lambda/Web` に、`ExecutedRequests` と `HTTPResponseStatusClass5XX`・`4XX` が出る（次元は `FunctionName` と `EndpointName`）。`AWS/Lambda` の `Invocations` には出ない。
+- **AWS MCP Server のツールの名前は、接頭辞が重なる。** 上流のツール名がすでに `aws___` で始まるので、Gateway では `aws___aws___run_script` になる。
+- **新しい Runtime のセッションでは、最初の頼みでツールの読み込みが間に合わないことがある。** 1回、エージェントが「MCP サーバーが接続中で、ツールが読み込まれていない」と答えた。同じ頼みを送り直すと動いた。
+- 疑似のサービスの Runtime のロググループは、保存期間が無期限で作られた。手で7日にした。

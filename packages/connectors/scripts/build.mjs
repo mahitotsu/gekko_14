@@ -10,7 +10,7 @@ const root = path.resolve(import.meta.dirname, '..');
 const out = path.join(root, '.build');
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
-for (const name of ['aws', 'github']) {
+for (const name of ['aws', 'github', 'status', 'activity']) {
   await build({
     entryPoints: [path.join(root, `src/${name}.ts`)], outfile: path.join(out, `${name}-main.js`),
     bundle: true, platform: 'node', format: 'esm', target: 'node22', packages: 'external',

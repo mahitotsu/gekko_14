@@ -65,7 +65,7 @@ async function resolveGithub(ctx: CallContext): Promise<{ event: ConnectionEvent
   }
   verified = undefined;
   const request = (forceAuthentication: boolean) => agentcore.send(new GetResourceOauth2TokenCommand({
-    workloadIdentityToken: ctx.workloadToken,
+    workloadIdentityToken: ctx.workloadToken ?? '', // requiresWorkloadToken（既定）なので、core が必ず渡す
     resourceCredentialProviderName: PROVIDER,
     oauth2Flow: 'USER_FEDERATION',
     scopes: [], // GitHub App の権限は App の設定で決まる

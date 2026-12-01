@@ -1,31 +1,177 @@
 {
   "kind": "grid",
   "title": "Gateway はエージェント用とツール用の2つで、推論だけを直接つなぐ（構成図）",
-  "desc": "利用者はブラウザから Web アプリにログインし、Web アプリはユーザーの JWT を付けて、エージェント用の Gateway 経由でエージェントを呼ぶ。エージェントは、ツールをツール用の Gateway（MCP）経由で呼ぶ。ツール用の Gateway は、ユーザーのトークンをつなぎ先ごとに交換して中継に渡し、中継が AWS MCP Server と GitHub の MCP サーバーへ、ユーザー専用の認証を付けて送る。推論だけは、Gateway を通さずに Anthropic へ直接つなぐ。",
+  "desc": "利用者はブラウザから Web アプリにログインし、Web アプリはユーザーの JWT を付けて、エージェント用の Gateway 経由でエージェントを呼ぶ。エージェントは、ツールをツール用の Gateway（MCP）経由で呼ぶ。ツール用の Gateway は、つなぎ先ごとにトークンを取り直して渡す。ユーザーごとのつなぎ先にはユーザーのトークンを交換し、稼働状況にはアプリの M2M のトークンを取る。AWS と GitHub には中継が要り、中継がユーザー専用の認証を付けて送る。稼働状況とアクティビティは疑似のサービスで、自分のロールで CloudWatch と CloudTrail を読む。推論だけは、Gateway を通さずに Anthropic へ直接つなぐ。",
   "nodes": [
-    { "id": "user", "row": 0, "col": 0, "shape": "actor", "lines": ["利用者", "ブラウザ"] },
-    { "id": "web", "row": 0, "col": 1, "lines": ["Web アプリ（BFF）", "Lambda Web Functions"] },
-    { "id": "agw", "row": 0, "col": 2, "cls": "k1", "lines": ["エージェント用 Gateway", "HTTP ターゲット"] },
-    { "id": "cognito", "row": 1, "col": 0, "lines": ["Cognito", "ログインと交換"] },
-    { "id": "identity", "row": 1, "col": 1, "lines": ["AgentCore Identity", "setup-token、OBO"] },
-    { "id": "agent", "row": 1, "col": 2, "lines": ["エージェント", "Runtime（AGUI）+ Agent SDK"] },
-    { "id": "anthropic", "row": 1, "col": 3, "lines": ["Anthropic", "推論（サブスクリプション）"] },
-    { "id": "tgw", "row": 2, "col": 2, "cls": "k1", "lines": ["ツール用 Gateway（MCP）", "トークン交換"] },
-    { "id": "conn", "row": 3, "col": 2, "lines": ["つなぎ先の中継", "Runtime（MCP）×2"] },
-    { "id": "awsmcp", "row": 4, "col": 1, "lines": ["AWS MCP Server", "ユーザーのロールセッション"] },
-    { "id": "ghmcp", "row": 4, "col": 3, "lines": ["GitHub の MCP", "3LO と照合"] }
+    {
+      "id": "user",
+      "row": 0,
+      "col": 0,
+      "shape": "actor",
+      "lines": [
+        "利用者",
+        "ブラウザ"
+      ]
+    },
+    {
+      "id": "web",
+      "row": 0,
+      "col": 1,
+      "lines": [
+        "Web アプリ（BFF）",
+        "Lambda Web Functions"
+      ]
+    },
+    {
+      "id": "agw",
+      "row": 0,
+      "col": 2,
+      "cls": "k1",
+      "lines": [
+        "エージェント用 Gateway",
+        "HTTP ターゲット"
+      ]
+    },
+    {
+      "id": "cognito",
+      "row": 1,
+      "col": 0,
+      "lines": [
+        "Cognito",
+        "ログインと交換"
+      ]
+    },
+    {
+      "id": "identity",
+      "row": 1,
+      "col": 1,
+      "lines": [
+        "AgentCore Identity",
+        "setup-token、OBO、M2M"
+      ]
+    },
+    {
+      "id": "agent",
+      "row": 1,
+      "col": 2,
+      "lines": [
+        "エージェント",
+        "Runtime（AGUI）+ Agent SDK"
+      ]
+    },
+    {
+      "id": "anthropic",
+      "row": 1,
+      "col": 3,
+      "lines": [
+        "Anthropic",
+        "推論（サブスクリプション）"
+      ]
+    },
+    {
+      "id": "tgw",
+      "row": 2,
+      "col": 2,
+      "cls": "k1",
+      "lines": [
+        "ツール用 Gateway（MCP）",
+        "トークン交換と M2M"
+      ]
+    },
+    {
+      "id": "conn",
+      "row": 3,
+      "col": 2,
+      "lines": [
+        "中継×2、疑似のサービス×2",
+        "Runtime（MCP）"
+      ]
+    },
+    {
+      "id": "awsmcp",
+      "row": 4,
+      "col": 1,
+      "lines": [
+        "AWS MCP Server",
+        "ユーザーのロールセッション"
+      ]
+    },
+    {
+      "id": "ghmcp",
+      "row": 4,
+      "col": 3,
+      "lines": [
+        "GitHub の MCP",
+        "3LO と照合"
+      ]
+    },
+    {
+      "id": "cw",
+      "row": 4,
+      "col": 2,
+      "lines": [
+        "CloudWatch・CloudTrail",
+        "稼働状況と本人の記録"
+      ]
+    }
   ],
   "edges": [
-    { "from": "user", "to": "web", "label": "Cookie で操作" },
-    { "from": "web", "to": "cognito", "label": "PKCE でログイン" },
-    { "from": "web", "to": "agw", "label": "JWT を付ける" },
-    { "from": "agw", "to": "agent", "label": "JWT をそのまま" },
-    { "from": "agent", "to": "identity", "label": "取り出す" },
-    { "from": "agent", "to": "anthropic", "label": "直接", "dashed": true },
-    { "from": "agent", "to": "tgw", "label": "JWT を付ける" },
-    { "from": "tgw", "to": "conn", "label": "交換したトークン" },
-    { "from": "conn", "to": "awsmcp", "label": "SigV4" },
-    { "from": "conn", "to": "ghmcp", "label": "Bearer" }
+    {
+      "from": "user",
+      "to": "web",
+      "label": "Cookie で操作"
+    },
+    {
+      "from": "web",
+      "to": "cognito",
+      "label": "PKCE でログイン"
+    },
+    {
+      "from": "web",
+      "to": "agw",
+      "label": "JWT を付ける"
+    },
+    {
+      "from": "agw",
+      "to": "agent",
+      "label": "JWT をそのまま"
+    },
+    {
+      "from": "agent",
+      "to": "identity",
+      "label": "取り出す"
+    },
+    {
+      "from": "agent",
+      "to": "anthropic",
+      "label": "直接",
+      "dashed": true
+    },
+    {
+      "from": "agent",
+      "to": "tgw",
+      "label": "JWT を付ける"
+    },
+    {
+      "from": "tgw",
+      "to": "conn",
+      "label": "交換か M2M のトークン"
+    },
+    {
+      "from": "conn",
+      "to": "awsmcp",
+      "label": "SigV4"
+    },
+    {
+      "from": "conn",
+      "to": "ghmcp",
+      "label": "Bearer"
+    },
+    {
+      "from": "conn",
+      "to": "cw",
+      "label": "サービスのロール"
+    }
   ],
-  "note": "矢印は要求の向き。実線は Gateway を通す経路とその前後、破線は Gateway を通さない経路。ツール用の Gateway が Identity と中継（B5）を経て Cognito とトークンを交換する流れは省いた。"
+  "note": "矢印は要求の向き。実線は Gateway を通す経路とその前後、破線は Gateway を通さない経路。ツール用の Gateway が Identity を経て Cognito からトークンを取る流れ（交換は B5 の変換役を通る）は省いた。"
 }

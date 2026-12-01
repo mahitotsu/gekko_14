@@ -6,6 +6,7 @@
 //   上流に送るものが来たときに作る。上流とのセッション（Mcp-Session-Id）は、このプロセスのメモリで持つ。
 //   Runtime は Mcp-Session-Id ごとにセッション（microVM）を分け、Gateway は自分のセッションごとに、この中継とのセッションを持つ。
 // - 認証の付け方（AWS は B5 + SigV4、GitHub は 3LO + 照合 + Bearer）は、つなぎ先ごとの部分（Connector）が決める。
+// - 上流を持たず、自分でツールに答える中継もある（local。ヘルプは 2LO のトークン、アクティビティは交換後のトークンで受ける）。
 // - 使えないとき:
 //   - 利用者が他社サービスで同意すれば使える（未接続、照合に通らない）→ tools/call に URL モードのエリシテーションを求めるエラー
 //     （URLElicitationRequiredError、-32042）を返す。URL は利用者に見せるもので、モデルには渡らない（MCP 2025-11-25）。
@@ -32,8 +33,19 @@ export type CallContext = {
   email?: string;
   emailVerified?: boolean;
   bearer: string;
-  workloadToken: string;
+  workloadToken?: string;  // requiresWorkloadToken の中継では必ずある
   sessionId: string;
+  // トークンの claim の値（記録と確認に使う。トークンそのものは記録しない）
+  clientId?: string;
+  scope?: string;
+  iat?: number;
+  jti?: string;
+};
+
+// 上流を持たずに、自分でツールに答える中継の部分
+export type LocalTools = {
+  tools: McpTool[];
+  call: (name: string, args: Record<string, unknown>, ctx: CallContext) => Promise<{ text: string; isError?: boolean }>;
 };
 
 // 上流へのリクエストに付けるもの。undefined なら上流に送らない。
@@ -44,7 +56,12 @@ export type McpTool = { name: string; [k: string]: unknown };
 export type Connector = {
   name: string;
   // 接続の状態を確かめる（照合を含む）。使えるときだけ upstream を返す。
-  resolve: (ctx: CallContext) => Promise<{ event: ConnectionEvent; upstream?: Upstream }>;
+  // local の中継では使わない。
+  resolve?: (ctx: CallContext) => Promise<{ event: ConnectionEvent; upstream?: Upstream }>;
+  // 上流を持たずに、自分でツールに答える（指定したときは resolve を使わない）
+  local?: LocalTools;
+  // workload access token を必須にするか（Identity から外のトークンを取る中継だけが要る。既定は true）
+  requiresWorkloadToken?: boolean;
   // 使えないときに tools/list で返す一覧（上流の一覧の写し）
   fallbackTools?: McpTool[];
   // 使わせるツールの名前（指定したときは、これ以外を一覧から外し、呼び出しも断る）
@@ -122,7 +139,7 @@ export function startConnector(connector: Connector) {
     const claims = bearer ? claimsOf(bearer) : {}; // Runtime の authorizer で検証済み（aud がこの中継のもの）
     const workloadToken = header(req, 'WorkloadAccessToken');
     const sub = String(claims.sub ?? '');
-    if (!sub || !workloadToken) return json(res, 401, { error: 'user not identified' });
+    if (!sub || (connector.requiresWorkloadToken !== false && !workloadToken)) return json(res, 401, { error: 'user not identified' });
     owner ??= sub;
     if (owner !== sub) return json(res, 403, { error: 'this session belongs to another user' });
 
@@ -158,7 +175,28 @@ export function startConnector(connector: Connector) {
       bearer,
       workloadToken,
       sessionId: header(req, 'mcp-session-id') ?? 'default',
+      clientId: typeof claims.client_id === 'string' ? claims.client_id : undefined,
+      scope: typeof claims.scope === 'string' ? claims.scope : undefined,
+      iat: typeof claims.iat === 'number' ? claims.iat : undefined,
+      jti: typeof claims.jti === 'string' ? claims.jti : undefined,
     };
+
+    if (connector.local) {
+      const token = { clientId: ctx.clientId, scope: ctx.scope, iat: ctx.iat, jti: ctx.jti };
+      if (msg.method === 'tools/list') { log({ token }); return reply({ result: { tools: connector.local.tools } }); }
+      const name = String(msg.params?.name ?? '');
+      if (!connector.local.tools.some((t) => t.name === name)) { log({ token, status: 'unknown_tool' }); return reply({ error: { code: -32602, message: `unknown tool: ${name}` } }); }
+      const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
+      let out: { text: string; isError?: boolean };
+      try { out = await connector.local.call(name, args, ctx); } catch (e) {
+        log({ token, status: 'error', error: (e as Error).name });
+        return reply({ result: { isError: true, content: [{ type: 'text', text: `${connector.name} でエラーが起きました（${(e as Error).name}）` }] } });
+      }
+      log({ token, status: out.isError ? 'tool_error' : 'ok' });
+      return reply({ result: { isError: out.isError ?? false, content: [{ type: 'text', text: out.text }] } });
+    }
+
+    if (!connector.resolve) return reply({ error: { code: -32603, message: 'connector has no upstream' } });
     const { event, upstream } = await connector.resolve(ctx);
 
     if (!upstream) {

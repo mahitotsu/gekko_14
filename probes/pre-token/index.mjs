@@ -3,6 +3,8 @@
 // アクセストークンには、外部のサービスとの照合に使うメールアドレス（email、email_verified）も入れる。
 // 平らな形（https://aws.amazon.com/tags/principal_tags/<Key>）を使う。
 export const handler = async (event) => {
+  // ユーザーのいないトークン（M2M）では、何も足さない
+  if (!event.request?.userAttributes?.sub) return event;
   const sub = event.request.userAttributes.sub;
   const claims = {
     'https://aws.amazon.com/source_identity': sub,
