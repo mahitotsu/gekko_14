@@ -1,3 +1,4 @@
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
@@ -363,6 +364,8 @@ export class ProbeStack extends cdk.Stack {
       environmentVariables: {
         SUBSCRIPTION_PROVIDER: subscriptionProvider,
         MAX_TURNS: '6',
+        // 考える量。既定（未指定）ではモデルがほとんど考えず、画面に思考が出ない（ノートの26節）
+        CLAUDE_EFFORT: 'xhigh',
         // つなぎ先（AWS MCP、GitHub の MCP）へは、ツール用 Gateway（MCP）を通してだけ出る
         TOOLS_GATEWAY_URL: toolsGateway.attrGatewayUrl,
         ...otelEnv('gekko-agent'),
@@ -515,6 +518,7 @@ export class ProbeStack extends cdk.Stack {
       ]),
     });
     const webClientName = 'web-bff';
+    const githubWorkloadName = 'gekko-github-connect';
     const webRole = new iam.Role(this, 'WebRole', { assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com') });
     sessions.grant(webRole, 'dynamodb:GetItem', 'dynamodb:PutItem', 'dynamodb:DeleteItem', 'dynamodb:UpdateItem');
     webRole.addToPolicy(new iam.PolicyStatement({ actions: ['cognito-idp:ListUserPoolClients', 'cognito-idp:DescribeUserPoolClient'], resources: [userPool.userPoolArn] }));
@@ -537,6 +541,9 @@ export class ProbeStack extends cdk.Stack {
         USER_POOL_ID: userPool.userPoolId,
         WEB_CLIENT_NAME: webClientName,
         SESSION_TABLE: sessions.tableName,
+        // GitHub の接続（左のパネル）: BFF が同意を始めて完了する。保管庫は中継と共有の workload identity
+        GITHUB_WORKLOAD: githubWorkloadName,
+        GITHUB_PROVIDER: 'github',
         CONFIG_PARAMETER: webConfigName,
         // BFF はエージェントの URL をメモリに持つ。接続先を変えたら、この値を上げて新しい版にする。
         AGENT_URLS_REVISION: '7',
@@ -581,11 +588,24 @@ export class ProbeStack extends cdk.Stack {
         }],
       }).node.addDependency(toolsGatewayRole);
     }
-    // 段階3: GitHub の中継の戻り先（BFF）。許可する Organization は、デプロイのときに -c githubOrg=<名前> で渡す。
+    // 段階3: GitHub の接続。同意の完了には、同意を始めたトークンそのものが要る（ノートの26節）。
+    // そのため、同意は BFF が自分のトークンで始めて完了し、中継は保管庫から読むだけにする。保管庫は workload identity ごとに分かれるので、
+    // サービスにひも付かない workload identity を1つ作り、BFF と中継で共有する（Runtime が作るものは、ほかから使えない。20節）。
+    new agentcore.CfnWorkloadIdentity(this, 'GithubConnectWorkload', {
+      name: githubWorkloadName,
+      allowedResourceOauth2ReturnUrls: [`${webOrigin}/connect/github/callback`],
+    });
+    // 許可する Organization は、デプロイのときに -c githubOrg=<名前> で渡す。戻り先は、照合に通らず保管庫のトークンを消すときに使う。
     connectorGithub.environmentVariables = {
       ...(connectorGithub.environmentVariables as Record<string, string>),
       CONNECT_RETURN_URL: `${webOrigin}/connect/github/callback`,
+      GITHUB_WORKLOAD: githubWorkloadName,
     };
+    // BFF が、共有の workload identity で、保管庫のトークンを引く・同意を始める・消す
+    webRole.addToPolicy(new iam.PolicyStatement({
+      actions: ['bedrock-agentcore:GetWorkloadAccessTokenForJWT', 'bedrock-agentcore:GetResourceOauth2Token'],
+      resources: vault('github'),
+    }));
     // BFF が、3LO の同意を完了させる（セッションの結びつけ）。
     // 完了の処理で、Identity は呼び出し元（BFF）の権限で、GitHub の provider の client secret を読み、認可コードをトークンに交換する。
     webRole.addToPolicy(new iam.PolicyStatement({
@@ -620,15 +640,29 @@ export class ProbeStack extends cdk.Stack {
       refreshTokenValidity: cdk.Duration.hours(8),
     });
     // マネージドログイン（バージョン2）は、クライアントごとにブランディングが要る
+    // 画面（packages/web/client）と同じ、霧のかかった計器盤の見た目にする。設定は既定値との差分だけを書く（infra/assets/login）。
+    // マネージドログインはフォントを選べないので、色、角、背景の画像、ロゴで寄せる。
+    const loginAsset = (file: string) => fs.readFileSync(path.join(__dirname, '../assets/login', file)).toString('base64');
     new cognito.CfnManagedLoginBranding(this, 'WebClientBranding', {
       userPoolId: userPool.userPoolId,
       clientId: webClient.userPoolClientId,
-      useCognitoProvidedValues: true,
+      useCognitoProvidedValues: false,
+      settings: JSON.parse(fs.readFileSync(path.join(__dirname, '../assets/login/branding.json'), 'utf8')),
+      assets: [
+        { category: 'PAGE_BACKGROUND', colorMode: 'DARK', extension: 'SVG', bytes: loginAsset('background.svg') },
+        { category: 'FORM_LOGO', colorMode: 'DARK', extension: 'SVG', bytes: loginAsset('logo.svg') },
+        { category: 'FAVICON_SVG', colorMode: 'DARK', extension: 'SVG', bytes: loginAsset('favicon.svg') },
+      ],
     }).node.addDependency(domain);
     // 両方の Gateway とエージェントの Runtime で、BFF のクライアントのトークンも受け付ける（中継の Runtime は、交換後のトークンの aud で受け付ける）
     const allowed = [userClient.userPoolClientId, webClient.userPoolClientId];
     for (const gw of [agentGateway, toolsGateway]) gw.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
     agentRuntime.authorizerConfiguration = { customJwtAuthorizer: { discoveryUrl, allowedClients: allowed } };
+    // アクティビティのレポートで、クライアント ID を名前に直して見せる（ID=名前 をカンマでつなぐ）。Cognito の権限は足さない
+    connectorActivity.addPropertyOverride('EnvironmentVariables.CLIENT_NAMES', [
+      `${webClient.userPoolClientId}=${webClientName}`, `${userClient.userPoolClientId}=user-cli`,
+      `${agentClient.ref}=agent-actor`, `${statusClient.ref}=status-reader`,
+    ].join(','));
     new cdk.CfnOutput(this, 'WebUrl', { value: webOrigin });
 
     // ---------- 出力 ----------

@@ -3,7 +3,7 @@
 import crypto from 'node:crypto';
 import { agentUrl } from './agui-run.mjs';
 import { readLocal } from '../scripts/lib.mjs';
-const { accessToken } = readLocal('tokens-me.json');
+const { accessToken } = readLocal('tokens-chikage.sanjo.json');
 const cases = [
   ['正しくない入力（{}）', { Authorization: `Bearer ${accessToken}` }, '{}'],
   ['JWT なし', {}, '{}'],

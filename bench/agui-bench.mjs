@@ -19,7 +19,7 @@ const SCENARIOS = {
 
 const rounds = Number(arg('rounds', '3'));
 const which = arg('scenario', 'all');
-const user = arg('user', 'me');
+const user = arg('user', 'chikage.sanjo');
 const names = which === 'all' ? Object.keys(SCENARIOS) : [which];
 const vias = arg('vias', 'gateway,runtime').split(',');
 

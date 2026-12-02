@@ -30,11 +30,20 @@ const MAX_LOG_ROWS = 100;
 const MAX_TRAIL_PAGES = 5; // 1ページ50件（ロールセッションの検索）
 const MAX_SESSION_PAGES = 2; // ロールセッションごと、リージョンごと
 const QUERY_WAIT_MS = 20_000;
+const MAX_TOKEN_ROWS = 30;
+// クライアント ID → 名前（CDK が ID=名前 をカンマでつないで渡す）
+const CLIENT_NAMES = new Map((process.env.CLIENT_NAMES ?? '').split(',').map((kv) => kv.split('=') as [string, string]).filter(([k, v]) => k && v));
+const clientName = (id: string) => (id ? CLIENT_NAMES.get(id) ?? id : '');
 
 // ツールの定義は JSON に置く。ツール用 Gateway のターゲットにも、同じ定義を渡す（infra/lib/tool-schemas.ts）。
 const tools = definition.tools as McpTool[];
 
-type LogRow = { time: string; source: string; event: string; rpc: string; status: string };
+// token は、記録に残したトークンの要約（claim の一部だけ。値と署名は残していない）。role は STS のロールセッション
+type LogRow = {
+  time: string; source: string; event: string; rpc: string; status: string;
+  token?: { tokenUse: string; clientId: string; aud: string; act: string; exp: string; jti: string };
+  role?: { arn: string; expiration: string };
+};
 
 // Runtime のロググループ（エージェントと中継）。Logs Insights は1回に50個まで。
 async function runtimeLogGroups(): Promise<string[]> {
@@ -57,7 +66,7 @@ async function logRows(sub: string, from: Date, to: Date): Promise<LogRow[]> {
     endTime: Math.ceil(to.getTime() / 1000),
     // sub は UUID の形を確かめてから埋め込む
     // MCP の手続き（initialize、通知、一覧）は外し、ツールの呼び出しと、それ以外の出来事（実行、ロールセッションなど）を残す
-    queryString: `fields @timestamp, @log, event, connector, rpc, status | filter sub = "${sub}" | filter event != "mcp" or rpc like "tools/call" | sort @timestamp desc | limit ${MAX_LOG_ROWS}`,
+    queryString: `fields @timestamp, @log, event, connector, rpc, status, token.tokenUse, token.clientId, token.aud, token.actClientId, token.exp, token.jti, assumedRoleArn, expiration | filter sub = "${sub}" | filter event != "mcp" or rpc like "tools/call" | sort @timestamp desc | limit ${MAX_LOG_ROWS}`,
   }));
   const queryId = started.queryId!;
   const deadline = Date.now() + QUERY_WAIT_MS;
@@ -69,7 +78,14 @@ async function logRows(sub: string, from: Date, to: Date): Promise<LogRow[]> {
         const f = Object.fromEntries(fields.map((x) => [x.field, x.value ?? '']));
         // @log は <アカウント>:<ロググループ>。Runtime の部分だけを残す
         const source = (String(f['@log'] ?? '').split(LOG_GROUP_PREFIX).pop() ?? '').replace(/-[A-Za-z0-9]{10}-DEFAULT$/, '');
-        return { time: f['@timestamp'] ?? '', source: f.connector ? `connector:${f.connector}` : source, event: f.event ?? '', rpc: f.rpc ?? '', status: f.status ?? '' };
+        // 変更前の形式の記録（token_use を持たない）は、項目が揃わないので表に出さない
+        const token = f['token.tokenUse']
+          ? { tokenUse: f['token.tokenUse'] ?? '', clientId: f['token.clientId'] ?? '', aud: f['token.aud'] ?? '', act: f['token.actClientId'] ?? '', exp: f['token.exp'] ?? '', jti: f['token.jti'] ?? '' }
+          : undefined;
+        const role = f.event === 'role-session' ? { arn: f.assumedRoleArn ?? '', expiration: f.expiration ?? '' } : undefined;
+        // 中継の Runtime のロググループ（gekko_connector_aws）は、connector の欄（connector:aws）と同じ表記にそろえる
+        const named = source.replace(/^gekko_connector_/, 'connector:').replace(/^gekko_agent_agui$/, 'agent');
+        return { time: f['@timestamp'] ?? '', source: f.connector ? `connector:${f.connector}` : named, event: f.event ?? '', rpc: f.rpc ?? '', status: f.status ?? '', token, role };
       });
     }
     if (r.status === 'Failed' || r.status === 'Cancelled' || r.status === 'Timeout') throw new Error(`Logs Insights query ${r.status}`);
@@ -124,6 +140,43 @@ async function trailRows(sub: string, from: Date, to: Date): Promise<TrailResult
   return { rows, sessions: sessions.length, truncated };
 }
 
+// Logs Insights の時刻（2026-12-02 03:04:05.678、UTC）をミリ秒に
+const ms = (t: string) => Date.parse(`${t.replace(' ', 'T')}Z`);
+const minutesLeft = (at: string, until: number) => (until > 1e12 && Number.isFinite(ms(at)) ? `${Math.round((until - ms(at)) / 60000)}` : '');
+
+// 届いたトークンの表。同じトークン（受け取った所と jti が同じ）は1行にまとめる
+function tokenSection(rows: LogRow[]): string[] {
+  const out: string[] = ['', '## あなたの身元で届いたトークン（各所の記録）'];
+  out.push('各所が受け取ったトークンの、中身（claim）の要約です。トークンの値と署名は記録していません。');
+  out.push('稼働状況（2LO、site_status）に届くトークンは、アプリの身元（status-reader）だけで利用者を持たないので、ここには出ません。');
+  type Agg = { first: string; last: string; count: number; place: string; kind: string; client: string; aud: string; act: string; left: string; id: string };
+  const seen = new Map<string, Agg>();
+  for (const r of rows) {
+    let a: Omit<Agg, 'first' | 'last' | 'count'> | undefined;
+    if (r.token) {
+      a = { place: r.source, kind: r.token.tokenUse === 'access' ? 'アクセストークン' : r.token.tokenUse, client: clientName(r.token.clientId),
+        aud: r.token.aud, act: clientName(r.token.act), left: minutesLeft(r.time, Number(r.token.exp) * 1000), id: r.token.jti };
+    } else if (r.role) {
+      a = { place: r.source, kind: 'STS の一時認証情報（ロールセッション）', client: '', aud: r.role.arn.split('/')[1] ?? '', act: '',
+        left: minutesLeft(r.time, Date.parse(r.role.expiration)), id: r.role.arn.split('/').pop() ?? '' };
+    }
+    if (!a) continue;
+    const key = `${a.place} ${a.id}`;
+    const cur = seen.get(key);
+    // rows は新しい順。最初に見たものを残し、いちばん古い時刻と回数を足していく
+    if (cur) { cur.count++; cur.first = r.time; cur.left = a.left || cur.left; }
+    else seen.set(key, { ...a, first: r.time, last: r.time, count: 1 });
+  }
+  if (seen.size === 0) { out.push('', '記録はありません。'); return out; }
+  out.push('', '| 最後に届いた時刻（UTC） | 受け取った所 | 種類 | クライアント | 宛先（aud）／ロール | エージェントの印（act） | 受け取った時の残り（分） | 回数 | 識別子の先頭 |',
+    '|---|---|---|---|---|---|---|---|---|');
+  for (const a of [...seen.values()].slice(0, MAX_TOKEN_ROWS)) {
+    out.push(`| ${a.last} | ${a.place} | ${a.kind} | ${a.client} | ${a.aud} | ${a.act} | ${a.left} | ${a.count} | ${a.id} |`);
+  }
+  if (seen.size > MAX_TOKEN_ROWS) out.push(`（ほかに${seen.size - MAX_TOKEN_ROWS}個。新しい${MAX_TOKEN_ROWS}個までを出しました）`);
+  return out;
+}
+
 function report(hours: number, logRowsOrError: LogRow[] | Error, trail: TrailResult | Error): string {
   const out: string[] = [`直近${hours}時間の、あなたの操作の記録です。`];
   out.push('', '## エージェントとツールの記録（Runtime のログ）');
@@ -136,6 +189,7 @@ function report(hours: number, logRowsOrError: LogRow[] | Error, trail: TrailRes
     out.push('', '| 時刻（UTC） | 記録の元 | 種類 | rpc | 状態 |', '|---|---|---|---|---|');
     for (const r of logRowsOrError.slice(0, 30)) out.push(`| ${r.time} | ${r.source} | ${r.event} | ${r.rpc} | ${r.status} |`);
   }
+  if (!(logRowsOrError instanceof Error)) out.push(...tokenSection(logRowsOrError));
   out.push('', '## AWS の API の呼び出し（CloudTrail、反映まで数分かかる）');
   if (trail instanceof Error) out.push(`読めませんでした（${trail.message}）`);
   else {

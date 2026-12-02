@@ -12,7 +12,12 @@
     "@aws-sdk/client-cognito-identity-provider": "^3.1179.0",
     "@aws-sdk/client-dynamodb": "^3.1179.0",
     "@aws-sdk/client-ssm": "^3.1179.0",
-    "@aws/aws-distro-opentelemetry-node-autoinstrumentation": "^0.15.0"
+    "@aws/aws-distro-opentelemetry-node-autoinstrumentation": "^0.15.0",
+    "@fontsource-variable/m-plus-1-code": "^5.3.1",
+    "@fontsource/rajdhani": "^5.3.0",
+    "@fontsource/share-tech-mono": "^5.3.0",
+    "dompurify": "^3.5.1",
+    "marked": "^18.4.0"
   },
   "devDependencies": {
     "@types/node": "^22.20.7",

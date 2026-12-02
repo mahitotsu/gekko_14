@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" preserveAspectRatio="xMidYMid slice">
+  <title>霧のかかった計器盤の背景</title>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1c3236"/><stop offset=".6" stop-color="#13242a"/><stop offset="1" stop-color="#0f1d21"/></linearGradient>
+    <radialGradient id="g1" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#c8f0e8" stop-opacity=".22"/><stop offset="1" stop-color="#c8f0e8" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g2" cx="50%" cy="50%" r="50%"><stop offset="0" stop-color="#78c8e6" stop-opacity=".14"/><stop offset="1" stop-color="#78c8e6" stop-opacity="0"/></radialGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" fill="none" stroke="#a0ecdc" stroke-opacity=".05" stroke-width="1"/></pattern>
+    <filter id="blur" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="40"/></filter>
+  </defs>
+  <rect width="1920" height="1080" fill="url(#sky)"/>
+  <rect width="1920" height="1080" fill="url(#grid)"/>
+  <g filter="url(#blur)">
+    <ellipse cx="960" cy="-40" rx="900" ry="420" fill="url(#g1)"/>
+    <ellipse cx="420" cy="420" rx="620" ry="260" fill="url(#g1)"/>
+    <ellipse cx="1500" cy="760" rx="700" ry="300" fill="url(#g2)"/>
+    <ellipse cx="900" cy="640" rx="1000" ry="180" fill="url(#g1)" opacity=".6"/>
+  </g>
+  <g fill="none" stroke="#43f5c8" stroke-opacity=".35" stroke-width="1.5">
+    <path d="M40 40h60M40 40v60"/><path d="M1880 1040h-60M1880 1040v-60"/>
+  </g>
+  <text x="40" y="1040" fill="#a2bdb7" fill-opacity=".5" font-family="monospace" font-size="16" letter-spacing="4">GEKKO // ACCESS NODE</text>
+</svg>

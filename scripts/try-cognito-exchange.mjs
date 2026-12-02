@@ -8,7 +8,7 @@ const cip = new CognitoIdentityProviderClient({ region: 'ap-northeast-1' });
 const { UserPoolClient: c } = await cip.send(new DescribeUserPoolClientCommand({ UserPoolId: o.UserPoolId, ClientId: o.AgentClientId }));
 const basic = 'Basic ' + Buffer.from(`${c.ClientId}:${c.ClientSecret}`).toString('base64');
 const tokenUrl = `${o.CognitoDomain}/oauth2/token`;
-const user = readLocal(`tokens-${arg('user', 'me')}.json`);
+const user = readLocal(`tokens-${arg('user', 'chikage.sanjo')}.json`);
 const claims = (t) => JSON.parse(Buffer.from(t.split('.')[1], 'base64url').toString());
 
 async function post(form) {

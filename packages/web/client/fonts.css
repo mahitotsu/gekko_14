@@ -1,0 +1,8 @@
+/* 画面のフォント。CSP（default-src 'self'）のため、外部から読まずに自前で配信する（esbuild が public/fonts に写す）。
+   - M PLUS 1 Code: 本文（日本語を含む、等幅寄りのゴシック）
+   - Rajdhani: 見出しとロゴ（ラテン文字だけ）
+   - Share Tech Mono: 計器の数字とラベル（ラテン文字だけ） */
+@import '@fontsource-variable/m-plus-1-code/index.css';
+@import '@fontsource/rajdhani/latin-500.css';
+@import '@fontsource/rajdhani/latin-700.css';
+@import '@fontsource/share-tech-mono/latin-400.css';

@@ -72,6 +72,27 @@ export type Connector = {
 
 const PROTOCOL_VERSION = '2025-11-25';
 const claimsOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>;
+// 受け取ったトークンの要約（記録用）。値と署名は残さず、claim のうち決めた項目だけを残す。
+// アクティビティのレポートが、これを読んで「あなたの身元で届いたトークン」を作る（activity.ts）。
+export type TokenSummary = {
+  tokenUse?: string; clientId?: string; aud?: string; scope?: string; actClientId?: string; iat?: number; exp?: number; jti?: string;
+};
+export function tokenSummary(claims: Record<string, unknown>): TokenSummary {
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
+  const act = claims.act && typeof claims.act === 'object' ? claims.act as Record<string, unknown> : undefined;
+  return {
+    tokenUse: str(claims.token_use),
+    clientId: str(claims.client_id),
+    aud: Array.isArray(claims.aud) ? claims.aud.filter((a) => typeof a === 'string').join(' ') : str(claims.aud),
+    scope: str(claims.scope),
+    actClientId: str(act?.client_id) ?? str(act?.sub),
+    iat: num(claims.iat),
+    exp: num(claims.exp),
+    jti: str(claims.jti)?.slice(0, 8),
+  };
+}
+
 function header(req: http.IncomingMessage, name: string): string | undefined {
   const v = req.headers[name.toLowerCase()];
   return Array.isArray(v) ? v[0] : v;
@@ -143,7 +164,9 @@ export function startConnector(connector: Connector) {
     owner ??= sub;
     if (owner !== sub) return json(res, 403, { error: 'this session belongs to another user' });
 
-    const log = (extra: Record<string, unknown>) => console.log(JSON.stringify({ event: 'mcp', connector: connector.name, sub, rpc: rpcName(msg), ms: Date.now() - started, ...extra }));
+    // ツールの呼び出しの記録には、受け取ったトークンの要約を付ける（値は残さない）
+    const token = msg.method === 'tools/call' ? tokenSummary(claims) : undefined;
+    const log = (extra: Record<string, unknown>) => console.log(JSON.stringify({ event: 'mcp', connector: connector.name, sub, rpc: rpcName(msg), ms: Date.now() - started, ...(token ? { token } : {}), ...extra }));
     const reply = (body: Record<string, unknown>, headers: Record<string, string> = {}) => json(res, 200, { jsonrpc: '2.0', id: msg.id, ...body }, headers);
 
     // 通知は上流に送らない（上流の initialized はセッションを作るときに送る）
@@ -182,17 +205,16 @@ export function startConnector(connector: Connector) {
     };
 
     if (connector.local) {
-      const token = { clientId: ctx.clientId, scope: ctx.scope, iat: ctx.iat, jti: ctx.jti };
-      if (msg.method === 'tools/list') { log({ token }); return reply({ result: { tools: connector.local.tools } }); }
+      if (msg.method === 'tools/list') { log({}); return reply({ result: { tools: connector.local.tools } }); }
       const name = String(msg.params?.name ?? '');
-      if (!connector.local.tools.some((t) => t.name === name)) { log({ token, status: 'unknown_tool' }); return reply({ error: { code: -32602, message: `unknown tool: ${name}` } }); }
+      if (!connector.local.tools.some((t) => t.name === name)) { log({ status: 'unknown_tool' }); return reply({ error: { code: -32602, message: `unknown tool: ${name}` } }); }
       const args = (msg.params?.arguments ?? {}) as Record<string, unknown>;
       let out: { text: string; isError?: boolean };
       try { out = await connector.local.call(name, args, ctx); } catch (e) {
-        log({ token, status: 'error', error: (e as Error).name });
+        log({ status: 'error', error: (e as Error).name });
         return reply({ result: { isError: true, content: [{ type: 'text', text: `${connector.name} でエラーが起きました（${(e as Error).name}）` }] } });
       }
-      log({ token, status: out.isError ? 'tool_error' : 'ok' });
+      log({ status: out.isError ? 'tool_error' : 'ok' });
       return reply({ result: { isError: out.isError ?? false, content: [{ type: 'text', text: out.text }] } });
     }
 

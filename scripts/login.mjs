@@ -2,7 +2,7 @@
 import { CognitoIdentityProviderClient, InitiateAuthCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { outputs, readLocal, writeLocal, arg, decodeClaims } from './lib.mjs';
 
-const user = arg('user', 'me');
+const user = arg('user', 'chikage.sanjo');
 const o = outputs();
 const { password } = readLocal('users.json')[user];
 const cip = new CognitoIdentityProviderClient({ region: 'ap-northeast-1' });

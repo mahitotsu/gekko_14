@@ -1,6 +1,6 @@
 // AG-UI のクライアント（@ag-ui/client の HttpAgent）で、エージェントを1回呼ぶ。
 // Web アプリ（BFF）→ エージェントの区間を、BFF と同じ呼び方で再現する。
-//   node agui-run.mjs --via gateway|runtime --prompt "..." [--user me] [--thread <id>] [--quiet]
+//   node agui-run.mjs --via gateway|runtime --prompt "..." [--user chikage.sanjo] [--thread <id>] [--quiet]
 // 出力: イベントの種類ごとの数と時刻、最初のイベントとテキストまでの時間、応答のテキスト
 import crypto from 'node:crypto';
 import { HttpAgent } from '@ag-ui/client';
@@ -14,14 +14,14 @@ export function agentUrl(via, o = outputs()) {
 }
 
 // 1回の実行。threadId を同じにすると、同じ Runtime のセッション（会話の続き）になる。
-export async function runOnce({ via, prompt, user = 'me', threadId = crypto.randomUUID(), history = [] }) {
+export async function runOnce({ via, prompt, user = 'chikage.sanjo', threadId = crypto.randomUUID(), history = [] }) {
   const { accessToken } = readLocal(`tokens-${user}.json`);
   const agent = new HttpAgent({
     url: agentUrl(via),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       // Runtime のセッション ID（33文字以上）。スレッドに対応させる。
-      'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': `agui-${user}-${threadId}`,
+      'X-Amzn-Bedrock-AgentCore-Runtime-Session-Id': `agui-${user.replace(/[^A-Za-z0-9-]/g, "-")}-${threadId}`,
     },
   });
   const messages = [...history, { id: crypto.randomUUID(), role: 'user', content: prompt }];
@@ -68,7 +68,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const r = await runOnce({
     via: arg('via', 'gateway'),
     prompt: arg('prompt', 'こんにちは。あなたは誰ですか？1文で答えてください。'),
-    user: arg('user', 'me'),
+    user: arg('user', 'chikage.sanjo'),
     threadId: arg('thread'),
   });
   const { messages, reply, ...summary } = r;

@@ -30,6 +30,8 @@ const PORT = 8080;
 const SUBSCRIPTION_PROVIDER = process.env.SUBSCRIPTION_PROVIDER ?? 'claude-subscription';
 const MODEL = process.env.CLAUDE_MODEL; // 未指定なら Claude Code の既定
 const MAX_TURNS = Number(process.env.MAX_TURNS ?? '6');
+// 考える量。既定（未指定）では、モデルがほとんど考えず、思考の要約が画面に届かない（ノートの26節）
+const EFFORT = (process.env.CLAUDE_EFFORT ?? 'xhigh') as 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 const TOOLS_GATEWAY_URL = process.env.TOOLS_GATEWAY_URL ?? '';
 const agentcore = new BedrockAgentCoreClient({ region: process.env.AWS_REGION });
 
@@ -54,11 +56,21 @@ const SYSTEM_PROMPT = `あなたは「gekko agent」という Web サイトの�
 - どのつなぎ先も読み取りだけです。作成、変更、削除はしません。手順を聞かれたら、実行のしかたを答えますが、実行はしません。
 - 他の利用者の情報は取れません。頼まれたら、取れない理由を伝えます。
 - GitHub に未接続のときは、画面に同意のリンクが出ます。利用者には、リンクを開いてつないでから、もう一度頼むよう伝えます。
-- 日本語で、簡潔に答えます。`;
+- 日本語で、簡潔に答えます。考えるときも日本語で考えます（考えた内容の要約は、利用者の画面に出ます）。`;
 
 function header(req: http.IncomingMessage, name: string): string | undefined {
   const v = req.headers[name.toLowerCase()];
   return Array.isArray(v) ? v[0] : v;
+}
+
+// 受け取ったトークンの要約（記録用）。値と署名は残さない。中継の記録（packages/connectors/src/core.ts の tokenSummary）と同じ項目
+function tokenSummary(c: Record<string, unknown>) {
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const num = (v: unknown) => (typeof v === 'number' ? v : undefined);
+  return {
+    tokenUse: str(c.token_use), clientId: str(c.client_id), aud: str(c.aud), scope: str(c.scope),
+    iat: num(c.iat), exp: num(c.exp), jti: str(c.jti)?.slice(0, 8),
+  };
 }
 
 function claimsOf(jwt: string): Record<string, unknown> {
@@ -78,7 +90,8 @@ type Proxy = Awaited<ReturnType<typeof startGatewayProxy>>;
 
 // Runtime のセッション（microVM）は会話のスレッド1つに対応する。統合のインスタンスもセッションに1つだけ作る。
 // 最初に来たユーザーに結びつけ、別のユーザーの JWT では使わせない。
-type Context = { sub: string; adapter: ClaudeAgentAdapter; proxy?: Proxy };
+// prep: セッションを作ったときの準備の時間（画面に出す）
+type Context = { sub: string; adapter: ClaudeAgentAdapter; proxy?: Proxy; prep: { tokenMs: number; proxyMs: number } };
 let context: Promise<Context> | undefined;
 let running = 0;
 // 実行中の応答にイベントを足す（onElicitation から使う）。実行のたびに差し替える。
@@ -93,8 +106,12 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
   const configDir = path.join(home, '.claude');
   process.env.CLAUDE_CONFIG_DIR = configDir;
 
+  let t = Date.now();
   const token = await subscriptionToken(workloadToken);
+  const tokenMs = Date.now() - t;
+  t = Date.now();
   const proxy = TOOLS_GATEWAY_URL ? await startGatewayProxy(TOOLS_GATEWAY_URL) : undefined;
+  const proxyMs = Date.now() - t;
   // Claude Code が接続を始める前に、JWT を入れておく
   proxy?.setBearer(bearer);
   const mcpServers: Record<string, { type: 'http'; url: string }> = proxy ? { [TOOLS_SERVER]: { type: 'http', url: proxy.url } } : {};
@@ -108,6 +125,7 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
     systemPrompt: SYSTEM_PROMPT,
     // 思考を要約の文で受け取り、画面に出す（AG-UI の REASONING_MESSAGE_CONTENT になる）。既定では暗号化された形だけが届く。
     thinking: { type: 'adaptive', display: 'summarized' },
+    effort: EFFORT,
     ...(MODEL ? { model: MODEL } : {}),
     mcpServers,
     strictMcpConfig: true,
@@ -134,7 +152,7 @@ async function createContext(sub: string, workloadToken: string, sessionId: stri
       if (!/sk-ant-|authorization/i.test(line)) console.error(`[claude] ${line.trimEnd()}`);
     },
   });
-  return { sub, adapter, proxy };
+  return { sub, adapter, proxy, prep: { tokenMs, proxyMs } };
 }
 
 async function handleInvocation(req: http.IncomingMessage, res: http.ServerResponse, raw: string) {
@@ -157,6 +175,8 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
   const runSpan = startInnerSpan('invoke_agent', requestContext(req.headers), {
     'gen_ai.operation.name': 'invoke_agent', 'gen_ai.agent.name': 'gekko-agent', 'session.id': sessionId,
   });
+  const fresh = !context; // このセッション（microVM）で最初の実行か
+  const ctxStarted = Date.now();
   if (!context) context = withContext(runSpan.ctx, () => createContext(sub, workloadToken, sessionId, bearer)).catch((e) => { context = undefined; throw e; });
   let ctx: Context;
   try { ctx = await context; } catch (e) { endSpan(runSpan.span, 500, e); throw e; }
@@ -166,13 +186,29 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
   if (ctx.proxy) ctx.proxy.trace.length = 0;
   ctx.proxy?.setTraceContext(runSpan.ctx);
 
+  const contextMs = Date.now() - ctxStarted;
   res.writeHead(200, { 'Content-Type': encoder.getContentType(), 'Cache-Control': 'no-cache' });
   const started = Date.now();
   const counts: Record<string, number> = {};
   const tools: string[] = [];
   let firstTextMs: number | undefined;
   running++;
-  emit = (e) => { if (!res.writableEnded) res.write(encoder.encode(e)); };
+  // AG-UI では RUN_STARTED が最初のイベントでなければならない。それより前に足すイベントは、RUN_STARTED のあとに送る。
+  let runStarted = false;
+  const pending: BaseEvent[] = [];
+  const write = (e: BaseEvent) => { if (!res.writableEnded) res.write(encoder.encode(e)); };
+  emit = (e) => { if (runStarted) write(e); else pending.push(e); };
+  const custom = (name: string, value: unknown) => emit?.({ type: EventType.CUSTOM, name, value } as BaseEvent);
+  // 画面で裏側を見せるための情報。トークン、JWT、利用者の ID は入れない。
+  const sc = runSpan.span.spanContext();
+  const traced = /^[0-9a-f]{32}$/.test(sc.traceId) && !/^0+$/.test(sc.traceId);
+  custom('gekko.run_info', {
+    sessionId, fresh, contextMs, prep: ctx.prep, model: MODEL ?? null, effort: EFFORT, maxTurns: MAX_TURNS,
+    // X-Ray の形のトレース ID。sampled が false なら、記録されていない
+    trace: traced ? { id: `1-${sc.traceId.slice(0, 8)}-${sc.traceId.slice(8)}`, sampled: (sc.traceFlags & 1) === 1, region: process.env.AWS_REGION } : null,
+  });
+  // ツール用 Gateway への要求を、1件ずつ画面へ送る（メソッド名、ツール名、状態コード、時間だけ）
+  ctx.proxy?.setOnTrace((t) => custom('gekko.mcp', { ...t, at: Date.now() - started }));
   try {
     await new Promise<void>((resolve) => {
       const sub$ = ctx.adapter.run(input).subscribe({
@@ -180,7 +216,8 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
           counts[e.type] = (counts[e.type] ?? 0) + 1;
           if (e.type === EventType.TEXT_MESSAGE_CONTENT && firstTextMs === undefined) firstTextMs = Date.now() - started;
           if (e.type === EventType.TOOL_CALL_START) tools.push((e as BaseEvent & { toolCallName?: string }).toolCallName ?? '?');
-          res.write(encoder.encode(e));
+          write(sanitize(e));
+          if (e.type === EventType.RUN_STARTED) { runStarted = true; for (const p of pending.splice(0)) write(p); }
         },
         error: (err: Error) => {
           res.write(encoder.encode({ type: EventType.RUN_ERROR, message: err.message } as BaseEvent));
@@ -193,15 +230,29 @@ async function handleInvocation(req: http.IncomingMessage, res: http.ServerRespo
   } finally {
     running--;
     emit = undefined;
+    ctx.proxy?.setOnTrace(undefined);
     ctx.proxy?.setTraceContext(ROOT_CONTEXT);
     endSpan(runSpan.span, res.statusCode);
     res.end();
     console.log(JSON.stringify({
       event: 'run', sub, sessionId, threadId: input.threadId, runId: input.runId,
-      elapsedMs: Date.now() - started, firstTextMs, counts, tools,
+      elapsedMs: Date.now() - started, firstTextMs, counts, tools, token: tokenSummary(claims),
       gatewayTrace: ctx.proxy?.trace,
     }));
   }
+}
+
+// アダプターが送る Claude Code の初期化の情報（CUSTOM system:init）は、画面に要る項目だけに絞る。
+// 元の中身には作業ディレクトリや、MCP の接続先（ローカルの中継の URL。推測されにくい値を含む）が入りうる。
+function sanitize(e: BaseEvent): BaseEvent {
+  const c = e as BaseEvent & { name?: string; value?: Record<string, unknown> };
+  if (e.type !== EventType.CUSTOM || c.name !== 'system:init' || !c.value) return e;
+  const v = c.value;
+  const servers = Array.isArray(v.mcp_servers) ? (v.mcp_servers as { name?: string; status?: string }[]).map((m) => ({ name: m.name, status: m.status })) : [];
+  return { ...c, value: {
+    model: v.model, claude_code_version: v.claude_code_version, permissionMode: v.permissionMode,
+    tools: Array.isArray(v.tools) ? (v.tools as string[]).length : undefined, mcp_servers: servers,
+  } } as BaseEvent;
 }
 
 function sendJson(res: http.ServerResponse, status: number, body: unknown) {

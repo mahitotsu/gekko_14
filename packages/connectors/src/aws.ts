@@ -55,7 +55,7 @@ async function roleSession(ctx: CallContext) {
   const c = r.Credentials;
   if (!c?.AccessKeyId || !c.SecretAccessKey || !c.SessionToken) throw new Error('AssumeRoleWithWebIdentity returned no credentials');
   cached = { creds: { accessKeyId: c.AccessKeyId, secretAccessKey: c.SecretAccessKey, sessionToken: c.SessionToken, expiration: c.Expiration }, assumedRoleArn: r.AssumedRoleUser?.Arn ?? '' };
-  console.log(JSON.stringify({ event: 'role-session', sub: ctx.sub, assumedRoleArn: cached.assumedRoleArn, sourceIdentity: r.SourceIdentity ?? null }));
+  console.log(JSON.stringify({ event: 'role-session', sub: ctx.sub, assumedRoleArn: cached.assumedRoleArn, sourceIdentity: r.SourceIdentity ?? null, expiration: c.Expiration?.toISOString() ?? null }));
   return cached;
 }
 

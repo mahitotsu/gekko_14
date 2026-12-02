@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DynamoDBClient, GetItemCommand, PutItemCommand, DeleteItemCommand, UpdateItemCommand } from '@aws-sdk/client-dynamodb';
 import { SSMClient, GetParameterCommand } from '@aws-sdk/client-ssm';
-import { BedrockAgentCoreClient, CompleteResourceTokenAuthCommand } from '@aws-sdk/client-bedrock-agentcore';
+import { BedrockAgentCoreClient, CompleteResourceTokenAuthCommand, GetResourceOauth2TokenCommand, GetWorkloadAccessTokenForJWTCommand } from '@aws-sdk/client-bedrock-agentcore';
 import { CognitoIdentityProviderClient, DescribeUserPoolClientCommand, ListUserPoolClientsCommand } from '@aws-sdk/client-cognito-identity-provider';
 
 // http は require で読み込む。ADOT（NODE_OPTIONS で読み込む）の http の自動の計装は、require の読み込みに割り込んで当たる。
@@ -80,10 +80,28 @@ async function tokenRequest(form: Record<string, string>): Promise<Tokens> {
   return body;
 }
 
+// ---------- GitHub の接続（左のパネル） ----------
+// 同意の完了（CompleteResourceTokenAuth）には、同意を始めたトークンそのものが要る（ノートの26節）。
+// そのため、同意は BFF が利用者のアクセストークンで始め、そのトークンを控えて、同じトークンで完了する。
+// 保管庫は、中継と共有の workload identity（GITHUB_WORKLOAD）。中継は、同じ workload で保管庫を読む（保管は利用者の sub ごと）。
+const GITHUB_WORKLOAD = env('GITHUB_WORKLOAD');
+const GITHUB_PROVIDER = env('GITHUB_PROVIDER');
+const CONNECT_TTL_S = 600; // 同意の URL の期限（10分）に合わせる
+type PendingConnect = { token: string; sessionUri: string };
+
+async function githubVault(userToken: string, returnUrl: string, forceAuthentication = false) {
+  const wat = (await agentcore.send(new GetWorkloadAccessTokenForJWTCommand({ workloadName: GITHUB_WORKLOAD, userToken }))).workloadAccessToken;
+  return agentcore.send(new GetResourceOauth2TokenCommand({
+    workloadIdentityToken: wat, resourceCredentialProviderName: GITHUB_PROVIDER, oauth2Flow: 'USER_FEDERATION', scopes: [],
+    resourceOauth2ReturnUrl: returnUrl, forceAuthentication,
+  }));
+}
+
 const claimsOf = (jwt: string) => JSON.parse(Buffer.from(jwt.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>;
 
 // ---------- セッション（DynamoDB。キーはセッション ID のハッシュ） ----------
-type Session = { sub: string; username: string; accessToken: string; refreshToken?: string; accessExp: number };
+// name: 画面に出す表示名（ID トークンの name。なければユーザー名）
+type Session = { sub: string; username: string; name?: string; accessToken: string; refreshToken?: string; accessExp: number };
 const keyOf = (kind: string, raw: string) => ({ pk: { S: `${kind}#${crypto.createHash('sha256').update(raw).digest('base64url')}` } });
 const nowS = () => Math.floor(Date.now() / 1000);
 
@@ -152,7 +170,10 @@ async function callback(req: Http.IncomingMessage, res: Http.ServerResponse, url
   const c = claimsOf(t.access_token);
   if (c.client_id !== CLIENT_ID || c.token_use !== 'access') return text(res, 400, 'unexpected token');
   const sid = crypto.randomBytes(32).toString('base64url');
-  const s: Session = { sub: String(c.sub), username: String(c.username ?? ''), accessToken: t.access_token, refreshToken: t.refresh_token, accessExp: Number(c.exp) };
+  // 表示名は ID トークン（スコープ profile）から読む。トークンのエンドポイントから TLS で直接受け取ったものなので、表示に使うだけなら署名の検証は省く
+  const id = t.id_token ? claimsOf(t.id_token) : {};
+  const name = typeof id.name === 'string' && id.name ? id.name : undefined;
+  const s: Session = { sub: String(c.sub), username: String(c.username ?? ''), name, accessToken: t.access_token, refreshToken: t.refresh_token, accessExp: Number(c.exp) };
   await putItem('session', sid, s, SESSION_TTL_S);
   console.log(JSON.stringify({ event: 'login', sub: s.sub, username: s.username }));
   res.writeHead(302, { Location: '/', 'Set-Cookie': [cookie('gk_sid', sid, SESSION_TTL_S), cookie('gk_login', '', 0)] }).end();
@@ -221,22 +242,72 @@ async function agent(req: Http.IncomingMessage, res: Http.ServerResponse) {
 }
 
 // 3LO の同意のあとの戻り先。Identity が session_id を付けてブラウザをここへ戻す。
-// Cookie のセッションの持ち主のトークンで CompleteResourceTokenAuth を呼ぶ。同意を始めた人と違えば、Identity が拒否する。
+// Cookie のセッションの持ち主のトークンを、中継と同じ条件で交換し、そのトークンで CompleteResourceTokenAuth を呼ぶ。
+// 同意を始めた人と違えば、Identity が拒否する。
+const connectReturnUrl = (req: Http.IncomingMessage) => `${origin(req)}/connect/github/callback`;
+
+// 状態: 保管庫に GitHub のトークンがあれば、GitHub のログイン名を返す。トークンの値は返さない。
+// 未接続のときも Identity は同意のセッションを作るが、使わずに捨てる（このトークンを控えていないので、完了には使えない）。
+async function githubStatus(req: Http.IncomingMessage, res: Http.ServerResponse) {
+  const cur = await currentSession(req);
+  if (!cur) return json(res, 401, { error: 'login required' });
+  try {
+    const r = await githubVault(cur.s.accessToken, connectReturnUrl(req));
+    if (!r.accessToken) return json(res, 200, { status: 'not_connected' });
+    const u = await fetch('https://api.github.com/user', { headers: { Authorization: `Bearer ${r.accessToken}`, Accept: 'application/vnd.github+json', 'User-Agent': 'gekko-bff' } });
+    const login = u.ok ? ((await u.json()) as { login?: string }).login : undefined;
+    return json(res, 200, { status: 'connected', login });
+  } catch (e) {
+    console.log(JSON.stringify({ event: 'connect-status', sub: cur.s.sub, error: (e as Error).name, message: (e as Error).message }));
+    return json(res, 200, { status: 'error', message: (e as Error).name });
+  }
+}
+
+// 接続: 同意を始め、同意の URL を返す。使ったトークンと session URI を控える（完了に同じトークンが要る）
+async function githubConnect(req: Http.IncomingMessage, res: Http.ServerResponse) {
+  if (req.headers.origin !== origin(req)) return json(res, 403, { error: 'cross-origin request' });
+  const cur = await currentSession(req);
+  if (!cur) return json(res, 401, { error: 'login required' });
+  const token = cur.s.accessToken;
+  const r = await githubVault(token, connectReturnUrl(req));
+  if (r.accessToken) return json(res, 200, { status: 'connected' });
+  if (!r.authorizationUrl || !r.sessionUri) return json(res, 502, { error: 'no authorization url' });
+  await putItem('connect', cur.sid, { token, sessionUri: r.sessionUri } satisfies PendingConnect, CONNECT_TTL_S);
+  console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'started' }));
+  json(res, 200, { status: 'consent', url: r.authorizationUrl });
+}
+
+// 切断: 保管庫のトークンを消す（forceAuthentication で呼ぶと消える。ノートの20節）。作られた同意のセッションは使わない
+async function githubDisconnect(req: Http.IncomingMessage, res: Http.ServerResponse) {
+  if (req.headers.origin !== origin(req)) return json(res, 403, { error: 'cross-origin request' });
+  const cur = await currentSession(req);
+  if (!cur) return json(res, 401, { error: 'login required' });
+  await githubVault(cur.s.accessToken, connectReturnUrl(req), true);
+  await deleteItem('connect', cur.sid);
+  console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'disconnected' }));
+  json(res, 200, { status: 'not_connected' });
+}
+
+// 戻り先: 控えた session URI と一致するときだけ、控えたトークン（同意を始めたもの）で完了する
 async function connectCallback(req: Http.IncomingMessage, res: Http.ServerResponse, url: URL) {
   const sessionUri = url.searchParams.get('session_id') ?? '';
   const cur = await currentSession(req);
   if (!cur) return page(res, 401, 'ログインしていません。元のタブでログインしてから、もう一度接続してください。');
-  if (!sessionUri) return page(res, 400, '接続の情報（session_id）がありません。');
+  const pending = await getItem<PendingConnect>('connect', cur.sid);
+  if (!pending || !sessionUri || pending.sessionUri !== sessionUri) {
+    console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'rejected', error: pending ? 'session mismatch' : 'no pending connect' }));
+    return page(res, 400, 'この接続は、この画面から始めたものではないか、期限（10分）が切れています。元のタブの左のパネルから、もう一度接続してください。');
+  }
   try {
-    await agentcore.send(new CompleteResourceTokenAuthCommand({ sessionUri, userIdentifier: { userToken: cur.s.accessToken } }));
+    await agentcore.send(new CompleteResourceTokenAuthCommand({ sessionUri, userIdentifier: { userToken: pending.token } }));
   } catch (e) {
     console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'rejected', error: (e as Error).name, message: (e as Error).message }));
-    // 原因を切り分けるため、エラーの文言と、戻り先に付いてきたパラメーターの名前（値は出さない）を表示する
-    const keys = [...url.searchParams.keys()].join(', ');
-    return page(res, 403, `接続を完了できませんでした（${(e as Error).name}: ${(e as Error).message}）。戻り先のパラメーター: ${keys}。session_id の先頭: ${sessionUri.slice(0, 34)}`);
+    return page(res, 403, `接続を完了できませんでした（${(e as Error).name}: ${(e as Error).message}）。元のタブの左のパネルから、もう一度接続してください。`);
+  } finally {
+    await deleteItem('connect', cur.sid);
   }
   console.log(JSON.stringify({ event: 'connect', sub: cur.s.sub, provider: 'github', result: 'completed' }));
-  page(res, 200, 'GitHub に接続しました。このタブを閉じて、元のタブでもう一度送ってください。');
+  page(res, 200, 'GitHub に接続しました。このタブを閉じて、元のタブに戻ってください。');
 }
 
 function page(res: Http.ServerResponse, status: number, message: string) {
@@ -248,7 +319,7 @@ function page(res: Http.ServerResponse, status: number, message: string) {
 async function me(req: Http.IncomingMessage, res: Http.ServerResponse) {
   const cur = await currentSession(req);
   if (!cur) return json(res, 401, { error: 'login required' });
-  json(res, 200, { username: cur.s.username, sub: cur.s.sub });
+  json(res, 200, { username: cur.s.username, name: cur.s.name ?? cur.s.username, sub: cur.s.sub });
 }
 
 // ---------- 小物 ----------
@@ -266,13 +337,17 @@ function json(res: Http.ServerResponse, status: number, body: unknown) {
 function text(res: Http.ServerResponse, status: number, body: string) {
   res.writeHead(status, { 'Content-Type': 'text/plain; charset=utf-8' }).end(body);
 }
-const STATIC: Record<string, string> = { '/': 'index.html', '/app.js': 'app.js' };
-const TYPES: Record<string, string> = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
-function serveStatic(res: Http.ServerResponse, file: string) {
+const STATIC: Record<string, string> = { '/': 'index.html', '/app.js': 'app.js', '/app.css': 'app.css' };
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.woff2': 'font/woff2', '.woff': 'font/woff',
+};
+// フォントのファイル（名前にハッシュが入るので、長くキャッシュしてよい）。名前に / を含めさせない
+const FONT = /^\/fonts\/([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.woff2?)$/;
+function serveStatic(res: Http.ServerResponse, file: string, immutable = false) {
   const body = fs.readFileSync(path.join(PUBLIC_DIR, file));
   res.writeHead(200, {
     'Content-Type': TYPES[path.extname(file)] ?? 'application/octet-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
     'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
     'X-Content-Type-Options': 'nosniff',
   }).end(body);
@@ -287,8 +362,13 @@ const server = http.createServer((req, res) => {
     if (route === 'POST /logout') return logout(req, res);
     if (route === 'GET /api/me') return me(req, res);
     if (route === 'GET /connect/github/callback') return connectCallback(req, res, url);
+    if (route === 'GET /api/connections/github') return githubStatus(req, res);
+    if (route === 'POST /api/connections/github/connect') return githubConnect(req, res);
+    if (route === 'POST /api/connections/github/disconnect') return githubDisconnect(req, res);
     if (route === 'POST /api/agent') return agent(req, res);
     if (req.method === 'GET' && STATIC[url.pathname]) return serveStatic(res, STATIC[url.pathname]!);
+    const font = req.method === 'GET' ? FONT.exec(url.pathname) : null;
+    if (font && fs.existsSync(path.join(PUBLIC_DIR, 'fonts', font[1]!))) return serveStatic(res, path.join('fonts', font[1]!), true);
     json(res, 404, { error: 'not found' });
   };
   handle().catch((e: Error) => {

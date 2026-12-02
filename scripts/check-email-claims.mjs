@@ -4,7 +4,7 @@
 import { CognitoIdentityProviderClient, UpdateUserAttributesCommand } from '@aws-sdk/client-cognito-identity-provider';
 import { readLocal, arg, decodeClaims } from './lib.mjs';
 
-const user = arg('user', 'me');
+const user = arg('user', 'chikage.sanjo');
 const { accessToken } = readLocal(`tokens-${user}.json`);
 const c = decodeClaims(accessToken);
 console.log(JSON.stringify({ user, hasEmail: typeof c.email === 'string', emailLength: c.email?.length ?? 0, email_verified: c.email_verified ?? null }));

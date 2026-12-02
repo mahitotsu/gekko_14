@@ -15,7 +15,8 @@ import type { AddressInfo } from 'node:net';
 import type { Context } from '@opentelemetry/api';
 import { ROOT_CONTEXT, endSpan, startInnerSpan, withContext } from './tracing.js';
 
-export type McpTrace = { rpc: string; status: number; ms: number }[];
+export type McpTraceEntry = { rpc: string; status: number; ms: number; local?: boolean };
+export type McpTrace = McpTraceEntry[];
 
 // 双方向に通すヘッダー
 const PASS_REQUEST = ['content-type', 'accept', 'mcp-session-id', 'mcp-protocol-version', 'last-event-id'];
@@ -34,6 +35,9 @@ export async function startGatewayProxy(gatewayUrl: string) {
   const trace: McpTrace = [];
   let bearer = '';
   let runContext: Context = ROOT_CONTEXT; // 実行中の実行（invoke_agent）のスパンの文脈
+  // 記録を1件足すたびに呼ぶ（エージェントが画面へ送る）。記録はメソッド名、ツール名、状態コード、時間だけ
+  let onTrace: ((t: McpTraceEntry) => void) | undefined;
+  const record = (t: McpTraceEntry) => { trace.push(t); onTrace?.(t); };
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -44,7 +48,7 @@ export async function startGatewayProxy(gatewayUrl: string) {
       const body = Buffer.concat(chunks);
       const local = req.method === 'POST' ? emptyList(body) : undefined;
       if (local) {
-        trace.push({ rpc: `${local.method}(local)`, status: 200, ms: 0 });
+        record({ rpc: local.method, status: 200, ms: 0, local: true });
         res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: local.id, result: local.result }));
         return;
       }
@@ -58,7 +62,7 @@ export async function startGatewayProxy(gatewayUrl: string) {
       try {
         const up = await withContext(inner.ctx, () => fetch(url, { method: req.method, headers, body: req.method === 'POST' ? body : undefined }));
         status = up.status;
-        trace.push({ rpc, status: up.status, ms: Date.now() - started });
+        record({ rpc, status: up.status, ms: Date.now() - started });
         const out: Record<string, string> = {};
         for (const h of PASS_RESPONSE) { const v = up.headers.get(h); if (v) out[h] = v; }
         res.writeHead(up.status, out);
@@ -84,6 +88,7 @@ export async function startGatewayProxy(gatewayUrl: string) {
     setBearer: (b: string) => { bearer = b; },
     // 実行ごとに、その実行のスパンの文脈を入れる（実行の外の要求は、新しいトレースになる）
     setTraceContext: (ctx: Context) => { runContext = ctx; },
+    setOnTrace: (fn: ((t: McpTraceEntry) => void) | undefined) => { onTrace = fn; },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }

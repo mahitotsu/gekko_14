@@ -1,9 +1,9 @@
-// デモデータ: テスト用ユーザー（me、other）に、メールアドレスと「確認済み」を管理者の操作で付ける。
+// デモデータ: テスト用ユーザー（chikage.sanjo、minato.wakasa）に、メールアドレスと「確認済み」を管理者の操作で付ける。
 // 段階3で、GitHub の確認済みのメールアドレスと照合するために使う。
 //
 // 使い方（ご自身の端末で実行してください）:
 //   cd scripts && node set-demo-emails.mjs
-//   → me には GitHub にサインインするメールアドレス、other には GitHub に登録していないメールアドレスを入力する。
+//   → chikage.sanjo には GitHub にサインインするメールアドレス、minato.wakasa には GitHub に登録していないメールアドレスを入力する。
 //
 // メールアドレスは Cognito にだけ渡す。ファイルには残さず、画面にも入力した文字以外は出さない。メールは送られない。
 import readline from 'node:readline/promises';
@@ -16,8 +16,8 @@ const rl = readline.createInterface({ input: process.stdin, output: process.stdo
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const prompts = {
-  me: 'me のメールアドレス（GitHub にサインインするアドレス）: ',
-  other: 'other のメールアドレス（GitHub に登録していないアドレス）: ',
+  'chikage.sanjo': 'chikage.sanjo のメールアドレス（GitHub にサインインするアドレス）: ',
+  'minato.wakasa': 'minato.wakasa のメールアドレス（GitHub に登録していないアドレス）: ',
 };
 for (const [username, prompt] of Object.entries(prompts)) {
   const email = (await rl.question(prompt)).trim();
